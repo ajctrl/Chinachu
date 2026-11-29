@@ -550,6 +550,35 @@ describe('durable recording deletion', function () {
 		assert.equal(fs.readFileSync(second.recorded, 'utf8'), 'second');
 	});
 
+	it('removes successive recordings without rewriting the rest of a large history', async function () {
+		const second = { id: 'two', recorded: path.join(fixture.root, 'second.ts') };
+		fs.writeFileSync(file, Buffer.alloc(4096));
+		fs.writeFileSync(second.recorded, 'second');
+		const rest = Array.from({ length: 2000 }, (_, index) => ({
+			id: String(index), detail: 'description '.repeat(140), recorded: path.join(fixture.root, index + '.ts')
+		}));
+		store.replace('recorded', [program, second, ...rest]);
+		const revision = store.revision('recorded').revision;
+		store.db.exec(`
+			CREATE TEMP TRIGGER keep_other_recordings BEFORE DELETE ON items
+			WHEN OLD.name = 'recorded' AND json_extract(OLD.value, '$.id') NOT IN ('one', 'two')
+			BEGIN SELECT RAISE(ABORT, 'unrelated history rewrite'); END
+		`);
+
+		await deletions.removeOldest(fail);
+		assert.equal(fs.existsSync(file), false);
+		assert.equal(fs.readFileSync(second.recorded, 'utf8'), 'second');
+		assert.deepEqual(store.read('recorded'), [second, ...rest]);
+		assert.deepEqual(deletions.pending(), []);
+		assert.equal(store.revision('recorded').revision, revision + 1);
+
+		await deletions.removeOldest(fail);
+		assert.equal(fs.existsSync(second.recorded), false);
+		assert.deepEqual(store.read('recorded'), rest);
+		assert.deepEqual(deletions.pending(), []);
+		assert.equal(store.revision('recorded').revision, revision + 2);
+	});
+
 	it('reads the history once per low-space sweep over 600 shared-path entries', async function () {
 		this.timeout(15000);
 		const history = Array.from({ length: 600 }, (_, i) => ({ ...program, id: String(i) }));
