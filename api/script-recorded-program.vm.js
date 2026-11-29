@@ -12,9 +12,12 @@
 		response.end('{}');
 		return;
 	}
-	const program = chinachu.getProgramById(request.param.id, data.recorded);
-	if (!program) return response.error(404);
+	const history = data.recorded;
+	const index = history.findLastIndex(program => program.id === request.param.id);
+	if (index < 0) return response.error(404);
+	const program = history[index];
 	program.isRemoved = !fs.existsSync(program.recorded);
+	reportHistoryFlag(index, program.isRemoved);
 	response.head(200);
 	response.end(JSON.stringify(program, null, '  '));
 })();

@@ -178,7 +178,15 @@ async function exercise(dir, cfg, ts, logo, sqlite) {
 		assert.equal(schedule.value.length, 3);
 		if (sqlite) {
 			assert.ok(schedule.headers.etag);
-			assert.equal((await call('GET', 'schedule.json', { headers: { 'if-none-match': schedule.headers.etag } })).status, 304);
+			const tag = schedule.headers.etag.replace(/^W\//, '');
+			for (const method of ['GET', 'HEAD']) {
+				for (const validator of [schedule.headers.etag, tag, '"old,tag", ' + tag, '*']) {
+					assert.equal((await call(method, 'schedule.json', { headers: { 'if-none-match': validator } })).status, 304);
+				}
+				assert.equal((await call(method, 'schedule.json', { headers: {
+					'if-none-match': '"old,tag"', 'if-modified-since': schedule.headers['last-modified']
+				} })).status, 200);
+			}
 		}
 		await check('HEAD', 'schedule.json');
 		const compression = { headers: { 'accept-encoding': 'deflate' }, label: 'deflate' };
@@ -220,7 +228,13 @@ async function exercise(dir, cfg, ts, logo, sqlite) {
 			}
 			return { ...v, used: 'live filesystem usage', avail: 'live filesystem space' };
 		} });
-		await get('recorded/movie/file.json', 200, { verify(v) { assert.equal(v.size, ts.length); } });
+		// The download in the first run can update the shared movie's access time.
+		const expectedAtime = fs.statSync(path.join(cfg.recordedDir, 'movie.m2ts')).atime.getTime();
+		await get('recorded/movie/file.json', 200, { project({ atime, ...metadata }) {
+			assert.equal(atime, expectedAtime);
+			assert.equal(metadata.size, ts.length);
+			return metadata;
+		} });
 		await get('recorded/movie/file.m2ts', 200, { verify: (_, r) => assert.deepEqual(r.bytes, ts) });
 		await get('channel/a/logo.png', 200, { verify: (_, r) => assert.deepEqual(r.bytes, logo) });
 		for (const root of ['channel/a', 'recorded/movie', 'recording/live']) {
@@ -387,8 +401,6 @@ async function main() {
 		const ts = fs.readFileSync(movie);
 		const logo = execFileSync('ffmpeg', ['-loglevel', 'error', '-i', movie, '-frames:v', '1', '-c:v', 'png', '-f', 'image2pipe', '-']);
 		execFileSync('ffprobe', ['-v', 'error', '-show_format', movie]);
-		// Both APIs stat the same inode. Keep relatime from moving atime between runs.
-		fs.utimesSync(movie, new Date(now + 86400000), new Date(now));
 		upstream = tuner(ts, logo, now + 3600000);
 		const upstreamPort = await serve(upstream);
 		const probe = http.createServer(), port = await serve(probe);

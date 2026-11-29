@@ -543,7 +543,8 @@ function httpServerMain(req, res, query) {
 			}
 
 			let mediaData;
-			if (stateScripts.has(target.script) || mediaCollections.has(target.script)) {
+			const stateScript = stateScripts.has(target.script) && !(target.script === 'scheduler' && ext === 'txt');
+			if (stateScript || mediaCollections.has(target.script)) {
 				try {
 					const result = await state.request(target.script, {
 						method: req.method, param, query, type: ext, encoding,
@@ -554,7 +555,7 @@ function httpServerMain(req, res, query) {
 						}
 					});
 					if (res.destroyed) return;
-					if (stateScripts.has(target.script)) {
+					if (stateScript) {
 						if (result.error) return resErr(result.error);
 						for (const [name, value] of Object.entries(result.headers)) res.setHeader(name, value);
 						writeHead(result.status);

@@ -2,12 +2,66 @@
 
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
-const { once } = require('node:events');
+const { on, once } = require('node:events');
 const fs = require('node:fs');
 const net = require('node:net');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
+const { MessageChannel, Worker } = require('node:worker_threads');
 const { stateFixture } = require('./helpers/state');
+
+describe('schedule response snapshot', function () {
+	it('releases SQLite before encoding and skips schedule reads for plain HEAD and 304', async function () {
+		const fixture = stateFixture();
+		try {
+			const reader = fixture.open(), writer = fixture.open();
+			const first = [{ programs: [{ id: 'first' }] }], next = [{ programs: [{ id: 'next' }] }];
+			writer.replace('schedule', first);
+			writer.db.exec('PRAGMA busy_timeout = 0');
+			const { Script } = require('node:vm');
+			const script = new Script(fs.readFileSync(require.resolve('../api/script-schedule.vm.js'), 'utf8'));
+			const zlib = require('node:zlib');
+			const read = reader.read.bind(reader);
+			let reads = 0;
+			reader.read = name => {
+				assert.ok(reader.db.isTransaction);
+				reads++;
+				return read(name);
+			};
+			async function request(method, encoding, headers = {}, stringify = JSON.stringify) {
+				const done = Promise.withResolvers();
+				const result = { headers: {} };
+				script.runInNewContext({ store: reader, request: { method, encoding, headers }, JSON: { stringify }, zlib,
+					response: {
+						setHeader(key, value) { result.headers[key] = value; },
+						head(status) { result.status = status; },
+						end: done.resolve, error: done.reject
+					}
+				});
+				result.body = await done.promise;
+				return result;
+			}
+			const head = await request('HEAD', '');
+			assert.equal(head.status, 200);
+			assert.equal(head.body, undefined);
+			const headers = { 'if-none-match': head.headers.etag };
+			for (const method of ['HEAD', 'GET']) assert.equal((await request(method, 'deflate', headers)).status, 304);
+			assert.equal(reads, 0);
+			const get = await request('GET', '', {}, value => {
+				writer.replace('schedule', next);
+				return JSON.stringify(value);
+			});
+			assert.equal(get.headers.etag, head.headers.etag);
+			assert.deepEqual(JSON.parse(get.body), first);
+			const zipped = await request('GET', 'deflate', headers);
+			const zippedHead = await request('HEAD', 'deflate', headers);
+			assert.notEqual(zipped.headers.etag, get.headers.etag);
+			assert.deepEqual(JSON.parse(zlib.inflateSync(zipped.body)), next);
+			assert.equal(zippedHead.headers['content-length'], zipped.body.length);
+			assert.equal(zippedHead.body, undefined);
+		} finally { fixture.close(); }
+	});
+});
 
 describe('WUI database contention over HTTP', function () {
 	this.timeout(15000);
@@ -53,6 +107,48 @@ describe('WUI database contention over HTTP', function () {
 	function request(name, options = {}) {
 		return fetch(base + name, { signal: AbortSignal.timeout(3000), ...options });
 	}
+
+	async function cleanup() {
+		const res = await request('recorded.json', { method: 'PUT', headers: { 'x-requested-with': 'XMLHttpRequest' } });
+		assert.equal(res.status, 200);
+		return res.json();
+	}
+
+	it('serves the scheduler log while a rule commit waits for an existing reader', async function () {
+		const log = 'RESERVE: one\n';
+		fs.writeFileSync(path.join(fixture.root, 'log/scheduler'), log);
+		const probe = fixture.open();
+		probe.db.exec('PRAGMA busy_timeout = 0');
+		db.db.exec('BEGIN');
+		db.read('rules'); // Hold a shared lock through the log request.
+		const rule = { sid: 1 };
+		const pending = request('rules.json', { method: 'POST', body: JSON.stringify(rule),
+			headers: { 'content-type': 'application/json', 'x-requested-with': 'XMLHttpRequest' }
+		});
+		try {
+			// The writer has acquired its write lock once another BEGIN IMMEDIATE fails.
+			// Our shared lock prevents it from committing until the log has been served.
+			let blocked = false;
+			for (let i = 0; i < 100 && !blocked; i++) {
+				try { probe.db.exec('BEGIN IMMEDIATE; ROLLBACK'); }
+				catch (error) {
+					if ((error.errcode & 255) !== 5) throw error;
+					blocked = true;
+				}
+				if (!blocked) await delay(10);
+			}
+			assert.ok(blocked, 'writer did not reach commit');
+			const response = await request('scheduler.txt');
+			assert.equal(response.status, 200);
+			assert.equal(await response.text(), log);
+			assert.deepEqual(db.read('rules'), []);
+		} finally {
+			db.db.exec('COMMIT');
+			await pending;
+		}
+		assert.equal((await pending).status, 201);
+		assert.deepEqual(db.read('rules'), [rule]);
+	});
 	it('serves reads and media while a write waits, and reports success only after commit', async function () {
 		const file = path.join(fixture.root, 'one.ts');
 		fs.writeFileSync(file, 'sample TS');
@@ -78,22 +174,28 @@ describe('WUI database contention over HTTP', function () {
 	});
 
 	it('drains a pending write on service shutdown', async function () {
+		const wui = require('../processes.json').apps.find(app => app.name === 'chinachu-wui');
 		db.db.exec('BEGIN IMMEDIATE');
 		const rule = { reserve_titles: ['pending'] };
 		const pending = request('rules.json', { method: 'POST', body: JSON.stringify(rule),
 			headers: { 'content-type': 'application/json', 'x-requested-with': 'XMLHttpRequest' } });
+		let forceKill;
 		try {
 			await delay(100);
 			assert.deepEqual(await (await request('rules.json')).json(), []);
-			child.kill('SIGQUIT');
-			await delay(100);
+			child.kill('SIGINT');
+			forceKill = setTimeout(() => child.kill('SIGKILL'), wui.kill_timeout ?? 1600);
+			await delay(1800);
 			assert.equal(child.exitCode, null);
 			assert.equal(child.signalCode, null);
 		} finally {
 			db.db.exec('COMMIT');
-			await pending;
+			try {
+				assert.equal((await pending).status, 201);
+				if (forceKill) assert.deepEqual(await exited, [0, null]);
+			}
+			finally { clearTimeout(forceKill); }
 		}
-		assert.deepEqual(await exited, [0, null]);
 		assert.deepEqual(db.read('rules'), [rule]);
 	});
 

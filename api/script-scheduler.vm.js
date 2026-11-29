@@ -50,16 +50,12 @@
 			response.end(JSON.stringify(result, null, '  '));
 			
 		} else {
-			
-			if (!fs.existsSync(define.SCHEDULER_LOG_FILE)) {
-				response.head(204);
-				response.end('');
-				return;
-			}
-			
-			response.head(200);
-			response.end(fs.readFileSync(define.SCHEDULER_LOG_FILE, 'ascii'));
-			
+			fs.readFile(define.SCHEDULER_LOG_FILE, 'ascii', function (error, text) {
+				if (response.destroyed) return;
+				if (error && error.code !== 'ENOENT') { log(error); return response.error(500); }
+				response.head(error ? 204 : 200);
+				response.end(text);
+			});
 		}
 	}
 

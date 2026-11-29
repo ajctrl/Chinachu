@@ -2,6 +2,7 @@
   "apps": [
     {
       "name": "chinachu-wui",
+      "kill_timeout": 30000,
       "script": "app-wui.js",
       "node_args" : "",
       "error_file": "/usr/local/var/log/chinachu-wui.stderr.log",
