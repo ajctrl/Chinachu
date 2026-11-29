@@ -256,6 +256,14 @@ describe('WUI database contention over HTTP', function () {
 		db.replace('recorded', [program, other]);
 		fs.renameSync(series, archive);
 
+		db.replace('recording', [{ ...program, id: 'live' }]);
+		const busy = await request('recorded/one.json', {
+			method: 'DELETE', headers: { 'x-requested-with': 'XMLHttpRequest' }
+		});
+		assert.equal(busy.status, 409);
+		assert.deepEqual(db.read('recorded'), [program, other]);
+		db.replace('recording', []);
+
 		const removed = await request('recorded/one.json', {
 			method: 'DELETE', headers: { 'x-requested-with': 'XMLHttpRequest' }
 		});

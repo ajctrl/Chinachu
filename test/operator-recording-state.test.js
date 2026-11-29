@@ -103,6 +103,59 @@ describe('operator recording and SQLite write contention', function() {
 
 	const programIds = name => locker.read(name).map(item => item.id);
 
+	function holdWriterRegistration() {
+		const { DatabaseSync } = require('node:sqlite');
+		const reader = new DatabaseSync(path.join(root, 'data/recording-pending.sqlite'), { readOnly: true });
+		reader.exec('BEGIN');
+		reader.prepare('SELECT count(*) FROM writers').get();
+		return reader;
+	}
+
+	it('saves buffered tuner bytes on the original connection after a journal reader releases its snapshot', async function() {
+		setup(['one']);
+		checkReserves();
+		const reader = holdWriterRegistration();
+		const input = inputs.get('one');
+		try {
+			await new Promise(resolve => setImmediate(resolve));
+			assert.equal(outputs.length, 0);
+			assert.equal(input.destroyed, false);
+			input.write('first');
+		} finally { reader.close(); }
+		const ended = once(input, 'end');
+		input.end('+last');
+		await ended;
+		await once(outputs[0], 'close');
+		assert.equal(tunerAttempts, 1);
+		assert.equal(fs.readFileSync(locker.read('recorded')[0].recorded, 'utf8'), 'first+last');
+	});
+
+	for (const reason of ['stop', 'shutdown', 'expiry']) {
+		it('releases the waiting tuner without opening a file on ' + reason, async function() {
+			setup(['one']);
+			checkReserves();
+			const reader = holdWriterRegistration();
+			const input = inputs.get('one');
+			try {
+				await new Promise(resolve => setImmediate(resolve));
+				assert.equal(input.destroyed, false);
+				const closed = once(input, 'close');
+				if (reason === 'stop') {
+					requestStop(locker, 'one');
+					onStoreChange('recording');
+				} else if (reason === 'shutdown') service.emit('SIGTERM');
+				else now = locker.read('reserves')[0].end;
+				await closed;
+			} finally { reader.close(); }
+			for (const retry of retries.splice(0)) retry();
+			checkReserves();
+			assert.equal(tunerAttempts, 1);
+			assert.equal(outputs.length, 0);
+			assert.deepEqual(programIds('recording'), []);
+			assert.deepEqual(programIds('recorded'), []);
+		});
+	}
+
 	for (const shared of [true, false]) {
 		it('postprocesses each completed file once when a postponed recording uses ' + (shared ? 'the same path' : 'another path'), async function() {
 			setup(['one']);
@@ -394,6 +447,115 @@ describe('operator recording and SQLite write contention', function() {
 			assert.equal(fs.readFileSync(file, 'utf8'), 'oldnew');
 		});
 	}
+
+	for (const published of [true, false]) {
+		it('keeps the automatic deletion request after a live file is renamed with the path ' + (published ? 'published' : 'unpublished'), async function() {
+			setup(['one']);
+			const [airing] = locker.read('reserves');
+			const file = path.join(root, 'movie.ts');
+			const moved = path.join(root, 'moved.ts');
+			fs.writeFileSync(file, 'old');
+			locker.replace('recorded', [{ ...airing, recorded: file }]);
+			locker.replace('reserves', [{ ...airing, recordedFormat: 'movie.ts' }]);
+			onStoreChange('reserves');
+			if (!published) locker.db.exec('BEGIN IMMEDIATE');
+			checkReserves();
+			await new Promise(resolve => setImmediate(resolve));
+			if (!published) locker.db.exec('COMMIT');
+			assert.equal(locker.read('recording').some(item => item.recorded === file), published);
+			const deletions = new RecordingDeletions(locker, root);
+			await deletions.removeOldest(error => assert.equal(error.status, 409));
+			const [request] = deletions.pending();
+			assert.equal(request.mode, 'retry-when-low');
+			fs.renameSync(file, moved);
+			function checkDeferred() {
+				deletions.recover(assert.fail);
+				assert.deepEqual(deletions.pending(), [request]);
+				assert.deepEqual(programIds('recorded'), ['one']);
+			}
+			checkDeferred();
+
+			locker.db.exec('BEGIN IMMEDIATE');
+			const closed = once(outputs[0], 'close');
+			inputs.get('one').end('+end');
+			await closed;
+			locker.db.exec('COMMIT');
+			checkDeferred();
+			for (const retry of retries.splice(0)) retry();
+			deletions.recover(assert.fail);
+			assert.deepEqual(deletions.pending(), []);
+			assert.deepEqual(programIds('recorded'), []);
+			assert.equal(fs.readFileSync(moved, 'utf8'), 'old+end');
+		});
+
+		it('preserves moved recording history through close with the live path ' + (published ? 'published' : 'unpublished'), async function() {
+			setup(['one']);
+			const [airing] = locker.read('reserves');
+			const file = path.join(root, 'series', 'movie.ts');
+			const moved = path.join(root, 'archive');
+			fs.mkdirSync(path.dirname(file));
+			fs.writeFileSync(file, 'old');
+			locker.replace('recorded', [{ ...airing, recorded: file }]);
+			locker.replace('reserves', [{ ...airing, recordedFormat: 'series/movie.ts' }]);
+			onStoreChange('reserves');
+			if (!published) locker.db.exec('BEGIN IMMEDIATE');
+			checkReserves();
+			await new Promise(resolve => setImmediate(resolve));
+			assert.equal(outputs.length, 1);
+			fs.renameSync(path.dirname(file), moved);
+			if (!published) locker.db.exec('COMMIT');
+			assert.equal(locker.read('recording').some(item => item.recorded === file), published);
+			const deletions = new RecordingDeletions(locker, root);
+			const remove = () => deletions.deleteManual(() => locker.read('recorded')[0], fn => locker.transaction(fn));
+			await assert.rejects(remove(), { status: 409 });
+			assert.deepEqual(programIds('recorded'), ['one']);
+			assert.deepEqual(deletions.pending(), []);
+
+			locker.db.exec('BEGIN IMMEDIATE');
+			const closed = once(outputs[0], 'close');
+			inputs.get('one').end('+end');
+			await closed;
+			locker.db.exec('COMMIT');
+			await assert.rejects(remove(), { status: 409 });
+			assert.deepEqual(programIds('recorded'), ['one']);
+
+			for (const retry of retries.splice(0)) retry();
+			await remove();
+			assert.deepEqual(programIds('recorded'), []);
+			assert.equal(fs.readFileSync(path.join(moved, 'movie.ts'), 'utf8'), 'old+end');
+		});
+	}
+
+	it('retires a killed writer on startup without replaying it as a completed recording', async function() {
+		const { spawnSync } = require('node:child_process');
+		setup([], fs, false, () => {
+			const file = path.join(root, 'series', 'movie.ts');
+			locker.addToHistory({ id: 'old', recorded: file });
+			const child = spawnSync(process.execPath, ['-e', `
+				const fs = require('node:fs');
+				const path = require('node:path');
+				const { StateStore } = require('./lib/state-store');
+				const { RecordingJournal } = require('./lib/recording-journal');
+				const { openRecordingFile } = require('./common/lib/recording-path');
+				const [root, file] = process.argv.slice(1);
+				new RecordingJournal(new StateStore(root), root).startWriting(file);
+				const fd = openRecordingFile(root, file, true);
+				fs.writeSync(fd, 'partial');
+				fs.renameSync(path.dirname(file), path.join(root, 'archive'));
+				process.kill(process.pid, 'SIGKILL');
+			`, root, file], { cwd: path.dirname(operator) });
+			assert.equal(child.signal, 'SIGKILL', child.stderr.toString());
+			const journal = new (require('node:sqlite').DatabaseSync)(path.join(root, 'data/recording-pending.sqlite'), { readOnly: true });
+			try { assert.equal(journal.prepare('SELECT filename FROM writers').get().filename, file); }
+			finally { journal.close(); }
+		});
+		assert.deepEqual(programIds('recorded'), ['old']);
+		assert.deepEqual(postprocessed, []);
+		const deletions = new RecordingDeletions(locker, root);
+		await deletions.deleteManual(() => locker.read('recorded')[0], fn => locker.transaction(fn));
+		assert.deepEqual(programIds('recorded'), []);
+		assert.equal(fs.readFileSync(path.join(root, 'archive', 'movie.ts'), 'utf8'), 'partial');
+	});
 
 	it('protects the journaled file when startup replays a deletion before committing history', function() {
 		setup(['one'], fs, false, ([program]) => {

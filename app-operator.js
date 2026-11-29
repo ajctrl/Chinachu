@@ -10,6 +10,7 @@ const CONFIG_FILE = __dirname + '/config.json';
 // 標準モジュールのロード
 const fs = require('fs');
 const path = require('node:path');
+const { setTimeout: delay } = require('node:timers/promises');
 const child_process = require('child_process');
 const { log } = require('./lib/logger');
 const { StateStore } = require('./lib/state-store');
@@ -318,9 +319,9 @@ function prepRecord(program) {
 		priority: program.priority,
 		signal: abortController.signal
 	})
-		.then(stream => {
+		.then(async stream => {
 			if (abortController.signal.aborted) { stream.destroy(); return; }
-			try { doRecord(program, stream); }
+			try { await doRecord(program, stream); }
 			catch (error) { stream.destroy(); throw error; }
 		})
 		.catch(err => {
@@ -360,29 +361,56 @@ function recordedName(program) {
 }
 
 // 録画実行
-function doRecord(program, stream) {
+async function doRecord(program, stream) {
 	const abortController = program._abortController;
 	let completedProgram, stopRequested;
 
-	log('RECORD: ' + printProgram(program));
-
-	// dummy
-	program.tuner = mirakurunTuner;
-	program.command = `mirakurun type=${program.channel.type} url=${stream.req.path} priority=${program.priority}`;// dummy
-	program.pid = -1;// dummy
-
 	// 保存先パス
 	const recPath = chinachu.resolveRecordingPath(config.recordedDir, recordedName(program));
-	program.recorded = recPath;
+	const { signal } = abortController;
+	let writer, inputError;
+	const rememberError = error => { inputError = error; };
+	stream.on('error', rememberError);
+	try {
+		for (;;) {
+			try {
+				writer = journal.startWriting(recPath);
+				break;
+			} catch (error) {
+				if ((error.errcode & 255) !== 5) throw error;
+			}
+			// Keep the original tuner connection under backpressure until its claim commits.
+			stream.pause();
+			await delay(100, undefined, { signal });
+			signal.throwIfAborted();
+			if (inputError || stream.destroyed) throw inputError ?? new Error('Tuner stream closed');
+			if (Date.now() >= (receivedUpdates.get(program)?.end ?? program.end)) {
+				throw new Error('Reservation ended while waiting for the recording journal');
+			}
+		}
+	} finally {
+		stream.removeListener('error', rememberError);
+	}
 
 	// 保存先を安全に開き、以降はパスを再解決しない。
-	const recFd = chinachu.openRecordingFile(config.recordedDir, recPath, true);
-	let recFile, closing, writes;
+	let recFd, recFile, closing, writes;
 	try {
+		log('RECORD: ' + printProgram(program));
+
+		// dummy
+		program.tuner = mirakurunTuner;
+		program.command = `mirakurun type=${program.channel.type} url=${stream.req.path} priority=${program.priority}`;// dummy
+		program.pid = -1;// dummy
+		program.recorded = recPath;
+		recFd = chinachu.openRecordingFile(config.recordedDir, recPath, true);
 		writes = trackRecordingWrites(recFd, fs);
 		recFile = fs.createWriteStream(null, { fd: recFd, autoClose: true,
 			fs: { write: writes.write, writev: writes.writev, close: closeRecordingFile } });
-	} catch (error) { fs.closeSync(recFd); throw error; }
+	} catch (error) {
+		try { if (recFd !== undefined) fs.closeSync(recFd); }
+		finally { releaseUnusedWriter(writer); }
+		throw error;
+	}
 	log('STREAM: ' + recPath);
 	Object.defineProperty(program, "_stream", {
 		configurable: true,
@@ -466,12 +494,14 @@ function doRecord(program, stream) {
 			}
 			const ownedHooks = pendingHooks.filter(hook => hook.writer === program && hook.program.recorded === recPath);
 			if (ownedHooks.length) closing.hookSequences = ownedHooks.map(hook => hook.sequence);
-			try { closing.sequence = journal.append(completedProgram, outcome, closing.publishedAiring, closing.hookSequences, closing.segment); }
-			catch (error) {
-				log('ERROR: recording journal save failed: ' + error.message);
-				setTimeout(() => closeRecordingFile(fd, callback), 1000);
-				return;
-			}
+		}
+		try {
+			const sequence = journal.closeWriter(writer, closing);
+			if (closing) closing.sequence = sequence;
+		} catch (error) {
+			log('ERROR: recording journal save failed: ' + error.message);
+			setTimeout(() => closeRecordingFile(fd, callback), 1000);
+			return;
 		}
 		fs.close(fd, callback);
 	}
@@ -492,6 +522,14 @@ function doRecord(program, stream) {
 		}
 
 		if (!recFile.destroyed) recFile.end();
+	}
+}
+
+function releaseUnusedWriter(token) {
+	try { journal.closeWriter(token); }
+	catch (error) {
+		log('ERROR: recording writer cleanup failed: ' + error.message);
+		setTimeout(() => releaseUnusedWriter(token), 1000);
 	}
 }
 

@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { RecordingDeletions } = require('../lib/recording-deletions');
+const { RecordingJournal } = require('../lib/recording-journal');
 const { openRecordingFile } = require('../common/lib/recording-path');
 const { stateFixture } = require('./helpers/state');
 
@@ -264,6 +265,22 @@ describe('durable recording deletion', function () {
 		deletions.recover(fail);
 		assert.equal(fs.existsSync(file), false);
 		assert.deepEqual(store.read('recorded'), []);
+	});
+
+	it('keeps history while an unpublished writer owns a file moved out of a recreated directory', async function () {
+		const archive = moveRecordingToArchive();
+		const journal = new RecordingJournal(fixture.open(), fixture.root);
+		const writer = journal.startWriting(program.recorded);
+		fs.renameSync(archive, archive + '.moved');
+		fs.mkdirSync(archive);
+		// Opening another journal connection must preserve the live writer.
+		new RecordingJournal(fixture.open(), fixture.root);
+		await assert.rejects(deleteManual(deletions), { status: 409 });
+		assert.deepEqual(store.read('recorded'), [program]);
+		journal.closeWriter(writer);
+		await deleteManual(deletions);
+		assert.deepEqual(store.read('recorded'), []);
+		assert.equal(fs.readFileSync(path.join(archive + '.moved', 'episode.ts'), 'utf8'), 'first');
 	});
 
 	it('removes only the missing history entry on a read-only NFS recording directory', function () {
