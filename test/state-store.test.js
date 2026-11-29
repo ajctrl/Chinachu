@@ -99,17 +99,47 @@ describe('SQLite state and migration', function () {
 		assert.deepEqual(result('RUNNING SCHEDULER.'), { time: 123, conflicts: [], reserves: [] });
 	});
 
-	it('rolls back every collection on bad input and retries from the corrected originals', function () {
-		fixture = stateFixture({ 'rules.json': [{}], 'data/recorded.json': [finished], 'excludes.json': [null] });
-		assert.throws(() => fixture.open(), /excludes.json/);
-		const db = new DatabaseSync(path.join(fixture.root, 'data/chinachu.sqlite'));
-		try {
-			assert.equal(db.prepare('PRAGMA user_version').get().user_version, 0);
-			assert.equal(db.prepare('SELECT count(*) AS n FROM sqlite_master').get().n, 0);
-		} finally { db.close(); }
-		fs.writeFileSync(path.join(fixture.root, 'excludes.json'), '[]');
-		assert.deepEqual(fixture.open().read('recorded'), [finished]);
+	it('imports zero-byte legacy lists as empty', function () {
+		const excludes = [{ channels: ['x'] }];
+		fixture = stateFixture({ 'config.json': { autoExclusionRules: excludes } });
+		const lists = ['schedule', 'reserves', 'recording', 'recorded', 'rules'];
+		for (const name of lists) {
+			fs.writeFileSync(path.join(fixture.root, name === 'rules' ? 'rules.json' : 'data/' + name + '.json'), '');
+		}
+
+		const store = fixture.open();
+		for (const name of lists) assert.deepEqual(store.read(name), []);
+		assert.deepEqual(store.read('excludes'), excludes);
 	});
+
+	it('imports legacy exclusion rules from a UTF-8 BOM config', function () {
+		const excludes = [{ reserve_titles: ['再放送'] }];
+		fixture = stateFixture({ 'data/recorded.json': [finished] });
+		const filename = path.join(fixture.root, 'config.json');
+		const text = '\uFEFF' + JSON.stringify({ autoExclusionRules: excludes });
+		fs.writeFileSync(filename, text);
+
+		const store = fixture.open();
+		assert.deepEqual(store.read('excludes'), excludes);
+		assert.deepEqual(store.read('recorded'), [finished]);
+		assert.equal(fs.readFileSync(filename, 'utf8'), text);
+	});
+
+	for (const [file, text] of [['rules.json', '['], ['excludes.json', '[null]'], ['excludes.json', '']]) {
+		it('rolls back on invalid input in ' + file + ' (' + JSON.stringify(text) + ') and can retry', function () {
+			fixture = stateFixture({ 'rules.json': [{}], 'data/recorded.json': [finished] });
+			const filename = path.join(fixture.root, file);
+			fs.writeFileSync(filename, text);
+			assert.throws(() => fixture.open(), error => error.message.includes(file + ':'));
+			const db = new DatabaseSync(path.join(fixture.root, 'data/chinachu.sqlite'));
+			try {
+				assert.equal(db.prepare('PRAGMA user_version').get().user_version, 0);
+				assert.equal(db.prepare('SELECT count(*) AS n FROM sqlite_master').get().n, 0);
+			} finally { db.close(); }
+			fs.writeFileSync(filename, '[]');
+			assert.deepEqual(fixture.open().read('recorded'), [finished]);
+		});
+	}
 
 	it('can simulate on a legacy installation without creating a database', function () {
 		fixture = stateFixture({ 'config.json': { autoExclusionRules: [{ channels: ['x'] }] } });

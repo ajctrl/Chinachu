@@ -130,7 +130,7 @@ npm ci
 `data/schedule.json`、`data/reserves.json`、`data/recording.json`、`data/recorded.json`、
 `rules.json`、`excludes.json` を `data/chinachu.sqlite` に一括で取り込み、全件を読み戻して照合します。
 `excludes.json` があれば空配列でも優先し、欠けている場合は `config.json` の `autoExclusionRules` を引き継ぎます。
-それ以外の未作成の一覧は空で開始します。入力ファイルが壊れている場合は移行全体を取り消します。エラーに表示されたファイルを修復して再実行してください。
+それ以外の未作成または0バイトの一覧は空で開始します。入力ファイルが壊れている場合は移行全体を取り消します。エラーに表示されたファイルを修復して再実行してください。
 
 出力にはチャンネル数（`schedule`）、番組数（`programs`）、各一覧の件数が表示されます。
 初回起動時も同じ移行を実行します。2回目以降の `./chinachu migrate` は現在のDBの件数を表示します。
