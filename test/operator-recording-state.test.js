@@ -81,8 +81,8 @@ describe('operator recording and SQLite write contention', function() {
 					return stream;
 				}
 			} },
-			fs: { ...fs, close: outputIO.close, existsSync: name => fs.existsSync(path.resolve(root, name)), createWriteStream(name, options) {
-				const output = fs.createWriteStream(name, { ...options, fs: { ...outputIO, close: options.fs.close } });
+			fs: { ...outputIO, existsSync: name => fs.existsSync(path.resolve(root, name)), createWriteStream(name, options) {
+				const output = fs.createWriteStream(name, options);
 				outputs.push(output);
 				return output;
 			} }
@@ -1065,6 +1065,88 @@ describe('operator recording and SQLite write contention', function() {
 				assert.ok(!Object.hasOwn(locker.read('recorded')[0], 'isPartial'));
 				assert.deepEqual(postprocessed, locker.read('recorded'));
 				assert.deepEqual(programIds('reserves'), []);
+			}
+		});
+	}
+
+	for (const result of ['automatic retry', 'manual retry', 'overwritten prefix']) {
+		it('handles a deletion racing an active recording write after restart: ' + result, async function() {
+			let diskFull = false;
+			let written = Promise.withResolvers();
+			setup(['one'], { ...fs, write(fd, buffer, offset, length, position, callback) {
+				if (diskFull) return callback(Object.assign(new Error('disk full'), { code: 'ENOSPC' }), 0);
+				fs.write(fd, buffer, offset, length, position, (...args) => { callback(...args); written.resolve(); });
+			}, writev(fd, buffers, position, done) {
+				// Force a short vector write and let the stream retry the remaining bytes.
+				fs.writev(fd, [buffers[0].subarray(0, 4)], position, (error, count) => done(error, count, buffers));
+			} });
+			checkReserves();
+			await new Promise(resolve => setImmediate(resolve));
+			inputs.get('one').write(Buffer.alloc(300000, 65));
+			await written.promise;
+			diskFull = true;
+			const failed = new Promise(resolve => outputs[0].once('close', resolve));
+			inputs.get('one').end('lost');
+			await failed;
+			const [partial] = locker.read('recorded');
+			fs.chmodSync(partial.recorded, 0o600);
+			diskFull = false;
+			checkReserves();
+			await new Promise(resolve => setImmediate(resolve));
+			const input = inputs.get('one');
+			written = Promise.withResolvers();
+			input.write('first append');
+			await written.promise;
+			let raced = false;
+			const deletions = new RecordingDeletions(locker, root, { ...fs, read(...args) {
+				assert.equal(locker.db.isTransaction, false);
+				raced = true;
+				written = Promise.withResolvers();
+				input.write('concurrent append');
+				written.promise.then(() => fs.read(...args));
+			} });
+			const manual = service => service.deleteManual(() => locker.read('recorded')[0], fn => locker.transaction(fn));
+			if (result === 'manual retry') await assert.rejects(manual(deletions), { status: 409 });
+			else await deletions.removeOldest(error => assert.equal(error.status, 409));
+			assert.ok(raced);
+			assert.equal(deletions.pending()[0].contentHash, null);
+			if (result === 'overwritten prefix') {
+				const fd = fs.openSync(partial.recorded, 'r+');
+				try { fs.writeSync(fd, Buffer.from('X'), 0, 1, 123456); }
+				finally { fs.closeSync(fd); }
+			}
+			locker.db.exec('BEGIN IMMEDIATE');
+			const closed = once(outputs[1], 'close');
+			outputs[1].cork();
+			input.write('vector write');
+			input.end('final append');
+			outputs[1].uncork();
+			await closed;
+			locker.db.exec('COMMIT');
+			boot(); // Replay the journal from a new connection before reconsidering the deletion.
+			fs.chmodSync(partial.recorded, 0o400); // A postprocessing hook can adjust permissions.
+			// An ordinary history update must preserve the writer's private checksums.
+			locker.replace('recorded', locker.read('recorded').map(item => ({ ...item, isRemoved: false })));
+			const restarted = new RecordingDeletions(locker, root);
+			const fail = error => { throw error; };
+			restarted.recover(fail);
+			await restarted.removeOldest(fail, () => false);
+			assert.ok(fs.existsSync(partial.recorded));
+			const newer = { id: 'two', recorded: path.join(root, 'newer.ts') };
+			fs.writeFileSync(newer.recorded, 'newer');
+			locker.addToHistory(newer);
+			if (result === 'overwritten prefix') {
+				await restarted.removeOldest(error => assert.equal(error.status, 409));
+				assert.equal(fs.readFileSync(partial.recorded)[123456], 88);
+				assert.deepEqual(programIds('recorded'), ['one']);
+				assert.equal(restarted.pending().length, 1);
+			} else {
+				if (result === 'manual retry') await manual(restarted);
+				else await restarted.removeOldest(fail);
+				assert.equal(fs.existsSync(partial.recorded), false);
+				assert.deepEqual(locker.read('recorded'), [newer]);
+				assert.equal(fs.readFileSync(newer.recorded, 'utf8'), 'newer');
+				assert.deepEqual(restarted.pending(), []);
 			}
 		});
 	}

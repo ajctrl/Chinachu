@@ -14,6 +14,7 @@ const child_process = require('child_process');
 const { log } = require('./lib/logger');
 const { StateStore } = require('./lib/state-store');
 const { RecordingDeletions } = require('./lib/recording-deletions');
+const { trackRecordingWrites } = require('./lib/recording-content');
 const { RecordingJournal } = require('./lib/recording-journal');
 const { saveRecording, finishRecording, sameAiring, publishedAiringOf, currentReservation, reservationForRetry } = require('./lib/program-state');
 const { createGotifyNotifier } = require('./lib/gotify-notifier');
@@ -376,10 +377,11 @@ function doRecord(program, stream) {
 
 	// 保存先を安全に開き、以降はパスを再解決しない。
 	const recFd = chinachu.openRecordingFile(config.recordedDir, recPath, true);
-	let recFile, closing;
+	let recFile, closing, writes;
 	try {
+		writes = trackRecordingWrites(recFd, fs);
 		recFile = fs.createWriteStream(null, { fd: recFd, autoClose: true,
-			fs: { write: fs.write, writev: fs.writev, close: closeRecordingFile } });
+			fs: { write: writes.write, writev: writes.writev, close: closeRecordingFile } });
 	} catch (error) { fs.closeSync(recFd); throw error; }
 	log('STREAM: ' + recPath);
 	Object.defineProperty(program, "_stream", {
@@ -453,14 +455,18 @@ function doRecord(program, stream) {
 		finalize();
 		const outcome = completionOutcome();
 		if (outcome) {
-			closing ??= { program: completedProgram, liveProgram: program, outcome };
+			if (!closing) {
+				closing = { program: completedProgram, liveProgram: program, outcome };
+				try { closing.segment = writes.segment(); }
+				catch (error) { log('WARNING: recording checksum unavailable: ' + error.message); }
+			}
 			const published = publishedAiringOf(program);
 			if (published.start !== completedProgram.start || published.end !== completedProgram.end) {
 				closing.publishedAiring = { id: published.id, start: published.start, end: published.end };
 			}
 			const ownedHooks = pendingHooks.filter(hook => hook.writer === program && hook.program.recorded === recPath);
 			if (ownedHooks.length) closing.hookSequences = ownedHooks.map(hook => hook.sequence);
-			try { closing.sequence = journal.append(completedProgram, outcome, closing.publishedAiring, closing.hookSequences); }
+			try { closing.sequence = journal.append(completedProgram, outcome, closing.publishedAiring, closing.hookSequences, closing.segment); }
 			catch (error) {
 				log('ERROR: recording journal save failed: ' + error.message);
 				setTimeout(() => closeRecordingFile(fd, callback), 1000);
@@ -579,7 +585,7 @@ function persistCompletion(entry) {
 		const airings = pendingCompletions.filter(pending => pending.program.id === program.id);
 		for (const pending of airings) {
 			if (pending.revise) {
-				journal.revise(pending.sequence, pending.program, pending.outcome, pending.publishedAiring, pending.hookSequences);
+				journal.revise(pending.sequence, pending.program, pending.outcome, pending.publishedAiring, pending.hookSequences, pending.segment);
 				delete pending.revise;
 			}
 		}
@@ -596,8 +602,8 @@ function persistCompletion(entry) {
 			const resumed = entry.successor || later.some(next =>
 				(next.publishedAiring && sameAiring(next.publishedAiring, entry.publishedAiring ?? program)) ||
 				(outcome !== 'finished' && sameAiring(next.program, program)));
-			const saved = resumed ? { historyEntry: store.addToHistory(program) } :
-				finishRecording(store, program, { retryWrite: outcome === 'write-failed', now: Date.now(), publishedAiring: entry.publishedAiring });
+			const saved = resumed ? { historyEntry: store.addToHistory(program, entry.segment) } :
+				finishRecording(store, program, { retryWrite: outcome === 'write-failed', now: Date.now(), publishedAiring: entry.publishedAiring, segment: entry.segment });
 			if (config.recordedCommand && outcome === 'finished') {
 				const owner = nextHookOwner(entry, later, saved.reserves ?? store.read('reserves'));
 				if (owner) saved.hookSuccessor = { id: owner.id, start: owner.start, end: owner.end };

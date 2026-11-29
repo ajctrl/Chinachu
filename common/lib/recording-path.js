@@ -139,6 +139,15 @@ function fingerprint(stat) {
 	return [stat.dev, stat.ino, stat.size, stat.ctimeNs, stat.mtimeNs, stat.birthtimeNs].join(':');
 }
 
+// Writer checksums cover the bytes. chmod or touch can change the timestamps
+// between segments or before verification without changing the file contents.
+function sameRecordingExtent(first, second) {
+	if (!first || !second) return false;
+	const [dev, ino, size, , , birth] = first.split(':');
+	const [otherDev, otherIno, otherSize, , , otherBirth] = second.split(':');
+	return Boolean(birth && birth !== '0' && birth === otherBirth && dev === otherDev && ino === otherIno && size === otherSize);
+}
+
 function matchesFingerprint(current, expected) {
 	// Pending deletions from earlier versions stored only the first four fields.
 	return current === expected || (typeof expected === 'string' && expected.split(':').length === 4 &&
@@ -172,10 +181,10 @@ function withIdleRecording(target, io, action) {
 
 // Hash the original byte range outside the database transaction. Both ends of
 // the read must see the same file version, even when a writer still has it open.
-async function recordingPrefix(directory, request, io = fs) {
-	const [dev, ino, size, , , birth] = request.fingerprint?.split(':') || [];
+async function recordingPrefix(directory, request, io = fs, writtenContent) {
+	const [dev, ino, size, ctime, , birth] = request.fingerprint?.split(':') || [];
 	const length = Number(size);
-	if (!birth || birth === '0' || !Number.isSafeInteger(length) || length <= 0) return null;
+	if (!birth || birth === '0' || !Number.isSafeInteger(length) || (!writtenContent && length <= 0)) return null;
 	let fd;
 	try {
 		fd = withParent(directory, request.filename, false, target => {
@@ -187,19 +196,33 @@ async function recordingPrefix(directory, request, io = fs) {
 		const current = fingerprint(stat);
 		if (!stat.isFile() || stat.nlink !== 1n || String(stat.dev) !== dev || String(stat.ino) !== ino ||
 			String(stat.birthtimeNs) !== birth) return null;
-		if (request.contentHash) {
+		if (writtenContent) {
+			// A truncation can start a new recording on the same inode.
+			const originTime = writtenContent.origin.split(':')[3];
+			if (!request.rootIdentity || !savedParentIdentity(directory, request) ||
+				!sameRecordingExtent(current, writtenContent.fingerprint) ||
+				(request.fingerprint !== writtenContent.origin && BigInt(ctime) <= BigInt(originTime))) return null;
+		} else if (request.contentHash) {
 			if (stat.size < BigInt(size)) return null;
 		} else if (current !== request.fingerprint) return null;
-		const hash = createHash('sha256');
-		const buffer = Buffer.allocUnsafe(Math.min(256 * 1024, length));
-		for (let offset = 0; offset < length;) {
-			const count = await new Promise((resolve, reject) => io.read(fd, buffer, 0, Math.min(buffer.length, length - offset), offset,
-				(error, bytes) => error ? reject(error) : resolve(bytes)));
-			if (!count || fingerprint(io.fstatSync(fd, { bigint: true })) !== current) return null;
-			hash.update(buffer.subarray(0, count));
-			offset += count;
+		const buffer = Buffer.allocUnsafe(256 * 1024);
+		let offset = 0;
+		for (const part of writtenContent?.parts ?? [{ size: length }]) {
+			const hash = createHash('sha256');
+			const end = offset + part.size;
+			while (offset < end) {
+				const count = await new Promise((resolve, reject) => io.read(fd, buffer, 0, Math.min(buffer.length, end - offset), offset,
+					(error, bytes) => error ? reject(error) : resolve(bytes)));
+				if (!count || fingerprint(io.fstatSync(fd, { bigint: true })) !== current) return null;
+				hash.update(buffer.subarray(0, count));
+				offset += count;
+			}
+			const digest = hash.digest('hex');
+			if (!writtenContent) return { token: request.token, fingerprint: current, digest };
+			if (digest !== part.digest) return { token: request.token, fingerprint: current, writerVerified: false };
 		}
-		return { token: request.token, fingerprint: current, digest: hash.digest('hex') };
+		if (BigInt(offset) === stat.size) return { token: request.token, fingerprint: current, writerVerified: true };
+		return null;
 	} catch (error) {
 		// An inaccessible or changing file provides no evidence for a retry.
 		if (error.code || error.status) return null;
@@ -226,7 +249,13 @@ function recordingTargetForRetry(directory, request, io = fs, manual = false, pr
 						status: 409, contentRequest: request, currentFingerprint: current
 					});
 				}
-				const verified = proof && proof.token === request.token && proof.fingerprint === current && proof.digest === request.contentHash;
+				if (!request.contentHash && stat.size > BigInt(size) && !proof) {
+					throw Object.assign(new Error('追記した録画の内容を確認できません。'), {
+						status: 409, writerRequest: request, currentFingerprint: current
+					});
+				}
+				const verified = proof && proof.token === request.token && proof.fingerprint === current &&
+					(request.contentHash ? proof.digest === request.contentHash : proof.writerVerified);
 				// An explicit retry can also confirm an unreadable legacy file after chmod.
 				if (verified || (manual && !request.contentHash && sameSizeAndMtime)) return { fingerprint: current, ...location };
 			}
@@ -272,4 +301,4 @@ function removeRecordingFile(directory, filename, io = fs, expected, expectedRoo
 	}, expectedRoot, expectedParent);
 }
 
-module.exports = { validateFormat, resolveRecordingPath, openRecordingFile, removeRecordingFile, recordingTarget, recordingTargetForRetry, recordingPrefix, savedParentIdentity };
+module.exports = { validateFormat, resolveRecordingPath, openRecordingFile, removeRecordingFile, recordingTarget, recordingTargetForRetry, recordingPrefix, savedParentIdentity, fingerprint, sameRecordingExtent };
