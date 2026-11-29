@@ -109,7 +109,7 @@ describe('SQLite state and migration', function () {
 		assert.deepEqual(fs.readdirSync(path.join(fixture.root, 'data')), []);
 	});
 
-	it('provides isolated JSON snapshots and count arguments to scheduler hooks', function () {
+	it('provides isolated JSON snapshots and count arguments to scheduler hooks', async function () {
 		fixture = stateFixture({ 'rules.json': [{ sid: 9 }], 'data/reserves.json': [manual] });
 		const hook = path.join(fixture.root, 'hook.cjs');
 		fs.writeFileSync(hook, `#!${process.execPath}
@@ -120,7 +120,25 @@ describe('SQLite state and migration', function () {
 			fs.writeFileSync(__dirname + '/result.json', JSON.stringify({ pid, files, input, counts: args.slice(3) }));
 		`, { mode: 0o700 });
 		const schedule = [{ id: 'ch', programs: [first] }];
-		require('../lib/scheduler-hook').runSchedulerHook(fixture.open(), hook, { sync: true, schedule, counts: ['3', '2'] });
+		const reader = fixture.open();
+		const writer = fixture.open();
+		writer.db.exec('PRAGMA busy_timeout = 0');
+		const writeFile = fs.writeFileSync;
+		let committed = false;
+		fs.writeFileSync = (file, ...args) => {
+			if (path.basename(file) === 'rules.json') {
+				writer.transaction(() => {
+					writer.replace('rules', []);
+					writer.replace('reserves', []);
+				});
+				committed = true;
+			}
+			return writeFile(file, ...args);
+		};
+		try {
+			await require('../lib/scheduler-hook').runSchedulerHook(reader, hook, { wait: true, schedule, counts: ['3', '2'] });
+		} finally { fs.writeFileSync = writeFile; }
+		assert.ok(committed);
 		const result = JSON.parse(fs.readFileSync(path.join(fixture.root, 'result.json')));
 		assert.equal(result.pid, String(process.pid));
 		assert.deepEqual(result.input, [[{ sid: 9 }], [manual], schedule]);

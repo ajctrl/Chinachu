@@ -89,13 +89,14 @@ function isRunning(callback) {
 }
 
 // Run user hooks outside the write transaction; they may invoke the CLI.
-function scheduler(schedule) {
+async function scheduler(schedule) {
 	log('RUNNING SCHEDULER.');
 	const hasStartHook = !simulation && Boolean(config.schedulerStartCommand);
 	if (hasStartHook) {
 		// The hook can reserve newly fetched programs through a separate CLI or API connection.
 		store.replace('schedule', schedule);
-		runSchedulerHook(store, config.schedulerStartCommand, { sync: true, schedule });
+		const proceed = await runSchedulerHook(store, config.schedulerStartCommand, { wait: true, schedule });
+		if (!proceed) return;
 	}
 	checkDuplicateIds(schedule);
 	const { counts, conflicts } = updateReservations(schedule, !hasStartHook);
@@ -427,7 +428,7 @@ function scheduleChannels(schedule) {
 		}
 	});
 
-	scheduler(schedule);
+	return scheduler(schedule);
 }
 
 // experimental
@@ -505,7 +506,7 @@ function getEpgFromMirakurun(path) {
 
 			log('Mirakurun -> tuners: ' + tuners.length);
 
-			scheduleChannels(channels);
+			return scheduleChannels(channels);
 		})
 		.catch(e => {
 
@@ -569,7 +570,7 @@ function mirakurunProgramsToLegacyPrograms(ch, programs) {
 }
 
 // 既に実行中か
-isRunning(running => {
+isRunning(async running => {
 
 	if (running) {
 		console.error('ERROR: Scheduler is already running.');
@@ -581,7 +582,8 @@ isRunning(running => {
 
 		// EPGデータを取得または番組表を読み込む
 		if (config.epgStartCommand) {
-			runSchedulerHook(store, config.epgStartCommand, { sync: true });
+			const proceed = await runSchedulerHook(store, config.epgStartCommand, { wait: true });
+			if (!proceed) return;
 		}
 
 		getEpgFromMirakurun(mirakurunPath);

@@ -3,7 +3,8 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { execFile } = require('node:child_process');
+const { execFile, fork, spawn } = require('node:child_process');
+const { once } = require('node:events');
 const { promisify } = require('node:util');
 const { setTimeout: delay } = require('node:timers/promises');
 const { stateFixture } = require('./helpers/state');
@@ -40,10 +41,10 @@ describe('scheduler hooks', function() {
 		return filename;
 	}
 
-	function schedule(config, args = []) {
+	function schedule(config, args = [], env = {}) {
 		fs.writeFileSync(path.join(root, 'config.json'), JSON.stringify(config));
 		return run(process.execPath, ['app-scheduler.js', ...args], { cwd: root, timeout: 5000,
-			env: { ...process.env, PATH: path.join(root, 'bin') + path.delimiter + process.env.PATH, NODE_PATH: path.join(repo, 'node_modules') } });
+			env: { ...process.env, PATH: path.join(root, 'bin') + path.delimiter + process.env.PATH, NODE_PATH: path.join(repo, 'node_modules'), ...env } });
 	}
 
 	it('lets the start hook reserve a newly published program using the CLI before planning', async function() {
@@ -72,6 +73,157 @@ describe('scheduler hooks', function() {
 		assert.match(stdout, /ERROR: .*missing-epg.*ENOENT/);
 		assert.match(stdout, /ERROR: .*missing-scheduler.*ENOENT/);
 		assert.deepEqual(store.read('reserves').map(program => program.id), ['b']);
+	});
+
+	it('plans reservations if the snapshot directory cannot be created', async function() {
+		store.replace('rules', [{}]);
+		const { stdout } = await schedule({ schedulerStartCommand: '/bin/true' }, [], { TMPDIR: path.join(root, 'absent') });
+		assert.match(stdout, /ERROR: \/bin\/true: .*ENOENT/);
+		assert.deepEqual(store.read('reserves').map(program => program.id), ['b']);
+	});
+
+	it('cleans a partially written snapshot and continues planning', async function() {
+		const tmp = path.join(root, 'tmp');
+		fs.mkdirSync(tmp);
+		const preload = hook('fail-write.cjs', `
+			const fs = require('node:fs');
+			const write = fs.writeFileSync;
+			fs.writeFileSync = (file, ...args) => {
+				if (file.startsWith(process.env.TMPDIR + '/chinachu-hook-') && file.endsWith('/reserves.json')) {
+					throw Object.assign(new Error('ENOSPC writing ' + file), { code: 'ENOSPC' });
+				}
+				return write(file, ...args);
+			};
+		`);
+		store.replace('rules', [{}]);
+		const { stdout } = await schedule({ schedulerStartCommand: '/bin/true' }, [], { TMPDIR: tmp, NODE_OPTIONS: '--require=' + preload });
+		assert.match(stdout, /ERROR: \/bin\/true: ENOSPC/);
+		assert.deepEqual(fs.readdirSync(tmp), []);
+		assert.deepEqual(store.read('reserves').map(program => program.id), ['b']);
+	});
+
+	for (const startHook of ['epgStartCommand', 'schedulerStartCommand']) {
+		for (const group of [true, false]) {
+			it('drains ' + startHook + ' when stopping the ' + (group ? 'service group' : 'scheduler PID'), async function() {
+				const tmp = path.join(root, 'tmp');
+				fs.mkdirSync(tmp);
+				const start = hook('start.cjs', `
+					const fs = require('node:fs');
+					const timeout = setTimeout(() => process.exit(1), 5000);
+					process.once('SIGTERM', () => setTimeout(() => {
+						for (const file of process.argv.slice(3)) JSON.parse(fs.readFileSync(file));
+						fs.writeFileSync('finished', 'read all snapshots');
+						clearTimeout(timeout);
+					}, 50));
+					fs.writeFileSync('ready', '');
+				`);
+				fs.writeFileSync(path.join(root, 'config.json'), JSON.stringify({ [startHook]: start }));
+				store.replace('rules', [{}]);
+				const before = store.revision('reserves');
+				const scheduler = spawn(process.execPath, ['app-scheduler.js'], {
+					cwd: root, detached: true, stdio: ['ignore', 'pipe', 'inherit'],
+					env: { ...process.env, TMPDIR: tmp, PATH: path.join(root, 'bin') + path.delimiter + process.env.PATH, NODE_PATH: path.join(repo, 'node_modules') }
+				});
+				const exited = once(scheduler, 'exit');
+				let output = '';
+				scheduler.stdout.on('data', chunk => { output += chunk; });
+				try {
+					const ready = path.join(root, 'ready');
+					for (let i = 0; i < 200 && !fs.existsSync(ready); i++) await delay(10);
+					assert.ok(fs.existsSync(ready), output);
+					process.kill(group ? -scheduler.pid : scheduler.pid, 'SIGTERM');
+					await exited;
+					assert.equal(fs.readFileSync(path.join(root, 'finished'), 'utf8'), 'read all snapshots');
+					assert.deepEqual(fs.readdirSync(tmp), []);
+					assert.deepEqual(store.revision('reserves'), before);
+					if (startHook === 'epgStartCommand') assert.doesNotMatch(output, /GETTING EPG/);
+				} finally {
+					if (scheduler.exitCode === null && scheduler.signalCode === null) {
+						process.kill(-scheduler.pid, 'SIGTERM');
+						await exited;
+					}
+				}
+			});
+		}
+	}
+
+	for (const endHook of ['epgEndCommand', 'schedulerEndCommand']) {
+		for (const phase of ['fork', 'first file']) {
+			it('cleans ' + endHook + ' when the service group stops at ' + phase, async function() {
+				const tmp = path.join(root, 'tmp');
+				fs.mkdirSync(tmp);
+				const end = hook('end.cjs', "require('node:fs').writeFileSync('started', '');");
+				const preload = hook('shutdown.cjs', `
+					if (process.argv[1].endsWith('app-scheduler.js')) {
+						const fs = require('node:fs'), cp = require('node:child_process');
+						const fork = cp.fork, write = fs.writeFileSync;
+						const stop = () => {
+							write('shutdown-phase', process.env.STOP_PHASE);
+							process.kill(-process.pid, 'SIGTERM');
+						};
+						cp.fork = (...args) => {
+							const helper = fork(...args);
+							if (process.env.STOP_PHASE === 'fork') stop();
+							return helper;
+						};
+						fs.writeFileSync = (file, ...args) => {
+							write(file, ...args);
+							if (process.env.STOP_PHASE === 'first file' && file.startsWith(process.env.TMPDIR + '/chinachu-hook-')) stop();
+						};
+					}
+				`);
+				fs.writeFileSync(path.join(root, 'config.json'), JSON.stringify({ [endHook]: end }));
+				const scheduler = spawn(process.execPath, ['app-scheduler.js'], {
+					cwd: root, detached: true, stdio: 'ignore', timeout: 5000,
+					env: { ...process.env, TMPDIR: tmp, STOP_PHASE: phase, NODE_OPTIONS: '--require=' + preload,
+						PATH: path.join(root, 'bin') + path.delimiter + process.env.PATH, NODE_PATH: path.join(repo, 'node_modules') }
+				});
+				assert.deepEqual(await once(scheduler, 'exit'), [null, 'SIGTERM']);
+				assert.equal(fs.readFileSync(path.join(root, 'shutdown-phase'), 'utf8'), phase);
+				for (let i = 0; i < 100 && fs.readdirSync(tmp).length; i++) await delay(10);
+				assert.deepEqual(fs.readdirSync(tmp), []);
+				assert.equal(fs.existsSync(path.join(root, 'started')), false);
+			});
+		}
+	}
+
+	it('keeps snapshots readable during group shutdown and removes them when the hook exits', async function() {
+		const end = hook('end.cjs', `
+			const fs = require('node:fs');
+			const timeout = setTimeout(() => process.exit(1), 5000);
+			process.on('SIGTERM', () => setTimeout(() => {
+				const input = process.argv.slice(3, 6).map(file => JSON.parse(fs.readFileSync(file)));
+				fs.writeFileSync('read-at-exit', JSON.stringify(input));
+				clearTimeout(timeout);
+			}, 50));
+			fs.writeFileSync('ready', '');
+		`);
+		const helper = fork(require.resolve('../lib/scheduler-hook'), [end, String(process.pid)], {
+			cwd: root, detached: true, silent: true, execArgv: [], env: { ...process.env, TMPDIR: root }
+		});
+		const exited = once(helper, 'exit');
+		try {
+			const [{ dir }] = await once(helper, 'message');
+			const files = ['rules', 'reserves', 'schedule'].map(name => {
+				const file = path.join(dir, name + '.json');
+				fs.writeFileSync(file, '[]');
+				return file;
+			});
+			helper.once('message', () => helper.disconnect());
+			helper.send(files);
+			const ready = path.join(root, 'ready');
+			for (let i = 0; i < 200 && !fs.existsSync(ready); i++) await delay(10);
+			assert.ok(fs.existsSync(ready));
+			process.kill(-helper.pid, 'SIGTERM');
+			await exited;
+			assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, 'read-at-exit'))), [[], [], []]);
+			assert.equal(fs.existsSync(dir), false);
+		} finally {
+			if (helper.exitCode === null && helper.signalCode === null) {
+				process.kill(-helper.pid, 'SIGKILL');
+				await exited;
+			}
+		}
 	});
 
 	it('runs the next update while both end hooks still hold their original snapshots', async function() {
