@@ -97,10 +97,8 @@ function scheduler(schedule) {
 		store.replace('schedule', schedule);
 		runSchedulerHook(store, config.schedulerStartCommand, { sync: true, schedule });
 	}
-	const { counts, conflicts } = store.transaction(() => {
-		if (!simulation && !hasStartHook) store.replace('schedule', schedule);
-		return planReservations(schedule);
-	}, !simulation);
+	checkDuplicateIds(schedule);
+	const { counts, conflicts } = updateReservations(schedule, !hasStartHook);
 	if (!simulation) log('WRITE: schedule, reserves');
 	if (config.conflictCommand) {
 		for (const program of conflicts) {
@@ -115,10 +113,35 @@ function scheduler(schedule) {
 	}
 }
 
-function planReservations(schedule) {
-	var i, j, k, l, a;
-	const rules = store.read('rules');
-	const excludes = store.read('excludes');
+// A single read transaction captures the inputs. Only a plan based on those
+// same revisions may publish its results and run its hooks.
+function updateReservations(schedule, publishSchedule) {
+	const inputs = ['rules', 'excludes', 'reserves'];
+	while (true) {
+		const snapshot = store.transaction(() => ({
+			revisions: inputs.map(name => store.revision(name).revision),
+			rules: store.read('rules'),
+			excludes: store.read('excludes'),
+			previousReserves: store.read('reserves')
+		}), false);
+		const messages = [];
+		const plan = planReservations(schedule, snapshot, message => messages.push(message));
+		if (!simulation) {
+			const saved = store.transaction(() => {
+				if (inputs.some((name, index) => store.revision(name).revision !== snapshot.revisions[index])) return false;
+				if (publishSchedule) store.replace('schedule', schedule);
+				const now = Date.now();
+				store.replace('reserves', plan.reserves.filter(reserve => reserve.end >= now));
+				return true;
+			});
+			if (!saved) continue;
+		}
+		for (const message of messages) log(message);
+		return plan;
+	}
+}
+
+function checkDuplicateIds(schedule) {
 	// IDが重複しているかチェックするだけ
 	var idMap = {};
 	schedule.forEach(function (ch) {
@@ -131,8 +154,10 @@ function planReservations(schedule) {
 			}
 		});
 	});
+}
 
-	const previousReserves = store.read('reserves');
+function planReservations(schedule, { rules, excludes, previousReserves }, report) {
+	var i, k, l, a;
 
 	var typeNum = {};
 
@@ -146,7 +171,7 @@ function planReservations(schedule) {
 		});
 	});
 
-	log('TUNERS: ' + JSON.stringify(typeNum));
+	report('TUNERS: ' + JSON.stringify(typeNum));
 
 	// 予約対象を集めてから共通除外を判定し、保存済みの操作状態を引き継ぐ。
 	var matches = buildCandidates(schedule, rules, previousReserves, config, excludes);
@@ -161,7 +186,7 @@ function planReservations(schedule) {
 	for (i = 0; i < matches.length; i++) {
 		a = matches[i];
 		if (!a.isDuplicate) { continue; }
-		log('DUPLICATE: ' + a.id + ' ' + dateFormat(new Date(a.start), 'isoDateTime') + ' [' + a.channel.name + '] ' + a.title);
+		report('DUPLICATE: ' + a.id + ' ' + dateFormat(new Date(a.start), 'isoDateTime') + ' [' + a.channel.name + '] ' + a.title);
 	}
 
 	// check conflict
@@ -200,7 +225,7 @@ function planReservations(schedule) {
 		if (!a.isConflict) {
 			continue;
 		} else {
-			log('!CONFLICT: ' + a.id + ' ' + dateFormat(new Date(a.start), 'isoDateTime') + ' [' + a.channel.name + '] ' + a.title);
+			report('!CONFLICT: ' + a.id + ' ' + dateFormat(new Date(a.start), 'isoDateTime') + ' [' + a.channel.name + '] ' + a.title);
 
 			conflicts.push(a);
 		}
@@ -217,10 +242,10 @@ function planReservations(schedule) {
 			reserves.push(a);
 
 			if (a.isSkip) {
-				log('!!!SKIP: ' + a.id + ' ' + dateFormat(new Date(a.start), 'isoDateTime') + ' [' + a.channel.name + '] ' + a.title);
+				report('!!!SKIP: ' + a.id + ' ' + dateFormat(new Date(a.start), 'isoDateTime') + ' [' + a.channel.name + '] ' + a.title);
 				++skipCount;
 			} else if (!a.isConflict) {
-				log('RESERVE: ' + a.id + ' ' + dateFormat(new Date(a.start), 'isoDateTime') + ' [' + a.channel.name + '] ' + a.title);
+				report('RESERVE: ' + a.id + ' ' + dateFormat(new Date(a.start), 'isoDateTime') + ' [' + a.channel.name + '] ' + a.title);
 				++reservedCount;
 			} else {
 				// 競合したときのログは既に出力済み
@@ -238,16 +263,13 @@ function planReservations(schedule) {
 	});
 
 	// results
-	log('MATCHES: ' + matches.length.toString(10));
-	log('DUPLICATES: ' + duplicateCount.toString(10));
-	log('CONFLICTS: ' + conflicts.length.toString(10));
-	log('SKIPS: ' + skipCount.toString(10));
-	log('RESERVES: ' + reservedCount.toString(10));
+	report('MATCHES: ' + matches.length.toString(10));
+	report('DUPLICATES: ' + duplicateCount.toString(10));
+	report('CONFLICTS: ' + conflicts.length.toString(10));
+	report('SKIPS: ' + skipCount.toString(10));
+	report('RESERVES: ' + reservedCount.toString(10));
 
-	if (!simulation) {
-		store.replace('reserves', reserves.filter(reserve => reserve.end >= Date.now()));
-	}
-	return { counts: [matches.length, duplicateCount, conflicts.length, skipCount, reservedCount].map(String), conflicts };
+	return { reserves, counts: [matches.length, duplicateCount, conflicts.length, skipCount, reservedCount].map(String), conflicts };
 }
 
 // (function) program converter

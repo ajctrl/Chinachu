@@ -256,7 +256,7 @@ describe('reservation exclusion state', function () {
 describe('scheduler and CLI persistence', function () {
 	const root = path.resolve(__dirname, '..');
 	let fixture, store, config;
-	function run(entry, args = {}) {
+	function run(entry, args = {}, { duringPlan, log = () => {} } = {}) {
 		const stopped = {};
 		const context = vm.createContext({
 			__dirname: root, console: { log() {}, info() {}, error() {} }, Buffer,
@@ -267,7 +267,10 @@ describe('scheduler and CLI persistence', function () {
 				if (name === 'fs') return { existsSync: file => !file.endsWith('scheduler.pid'), writeFileSync() {} };
 				if (name === 'opts') { return { parse() {}, get(key) { return args[key]; } }; }
 				if (name === 'child_process') { return { execSync() {} }; }
-				if (name === './lib/logger') { return { log() {} }; }
+				if (name === './lib/logger') { return { log }; }
+				if (name === './lib/reservation-planner' && duringPlan) return {
+					...planner, buildCandidates(...inputs) { duringPlan(); return planner.buildCandidates(...inputs); }
+				};
 				if (name === './lib/mirakurun-client') { return { configureMirakurunClient() {} }; }
 				if (name === 'mirakurun') { return { default: class { getServices() { return new Promise(() => {}); } } }; }
 				return require(name.startsWith('./') ? path.join(root, name) : name);
@@ -292,6 +295,39 @@ describe('scheduler and CLI persistence', function () {
 		store = fixture.open();
 	});
 	afterEach(function () { fixture.close(); });
+
+	for (const collection of ['rules', 'excludes', 'reserves']) {
+		it('keeps planning outside SQLite and retries a concurrent edit to ' + collection, function () {
+			const other = fixture.open();
+			other.db.exec('PRAGMA busy_timeout = 0');
+			const p = program({ fullTitle: 'ABC' });
+			const programs = [p];
+			// A schedule larger than the default SQLite page cache forces dirty pages to spill.
+			store.replace('rules', [{ reserve_titles: ['ABC'] }]);
+			store.replace('excludes', []);
+			if (collection === 'rules') {
+				for (let i = 0; i < 12000; i++) programs.push({ ...p, id: 'extra-' + i, title: 'extra', fullTitle: 'extra' });
+			}
+			store.replace('schedule', [{ programs }]);
+			const revision = store.revision('schedule').revision;
+			let attempts = 0;
+			const messages = [];
+			const reserves = run('app-scheduler.js', {}, { log: message => messages.push(message), duringPlan() {
+				assert.equal(store.db.isTransaction, false);
+				if (++attempts > 1) return;
+				assert.deepEqual(other.read('rules'), [{ reserve_titles: ['ABC'] }]);
+				if (collection === 'rules') other.replace('rules', []);
+				if (collection === 'excludes') other.replace('excludes', [{ channels: ['27'] }]);
+				if (collection === 'reserves') other.replace('reserves', [{ ...p, isManualReserved: true }]);
+			} });
+			assert.equal(attempts, 2);
+			assert.equal(store.revision('schedule').revision, revision + 1);
+			assert.equal(messages.filter(line => line.startsWith('MATCHES:')).length, 1);
+			if (collection === 'rules') assert.deepEqual(reserves, []);
+			if (collection === 'excludes') assert.equal(reserves[0].isAutoSkip, true);
+			if (collection === 'reserves') assert.equal(reserves[0].isManualReserved, true);
+		});
+	}
 
 	it('persists channel exclusion evidence through scheduler saves and CLI overrides', function() {
 		const p = program();
