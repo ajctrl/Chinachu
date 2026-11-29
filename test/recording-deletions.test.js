@@ -267,6 +267,23 @@ describe('durable recording deletion', function () {
 		assert.deepEqual(store.read('recorded'), []);
 	});
 
+	it('keeps both histories if a missing shared file reappears during deletion', function () {
+		const other = { ...program, id: 'two' };
+		store.replace('recorded', [program, other]);
+		fs.unlinkSync(file);
+		const request = prepare();
+		const service = new RecordingDeletions(store, fixture.root, { ...fs, lstatSync(target, options) {
+			try { return fs.lstatSync(target, options); }
+			catch (error) {
+				if (error.code === 'ENOENT') fs.writeFileSync(file, 'restored');
+				throw error;
+			}
+		} });
+		assert.equal(service.unlinkOrDefer(request).status, 409);
+		assert.deepEqual(store.read('recorded'), [program, other]);
+		assert.equal(fs.readFileSync(file, 'utf8'), 'restored');
+	});
+
 	it('keeps history while an unpublished writer owns a file moved out of a recreated directory', async function () {
 		const archive = moveRecordingToArchive();
 		const journal = new RecordingJournal(fixture.open(), fixture.root);
@@ -281,6 +298,27 @@ describe('durable recording deletion', function () {
 		await deleteManual(deletions);
 		assert.deepEqual(store.read('recorded'), []);
 		assert.equal(fs.readFileSync(path.join(archive + '.moved', 'episode.ts'), 'utf8'), 'first');
+	});
+
+	it('requires the original parent and an idle path to delete missing shared history on retry', async function () {
+		const archive = moveRecordingToArchive();
+		const other = { ...program, id: 'two' };
+		store.replace('recorded', [program, other]);
+		await assert.rejects(deleteManual(deletions), { status: 409 });
+		fs.renameSync(archive, archive + '.offline');
+		fs.mkdirSync(archive);
+		await assert.rejects(deleteManual(deletions), { status: 409 });
+		assert.deepEqual(store.read('recorded'), [program, other]);
+		fs.rmdirSync(archive);
+		fs.renameSync(archive + '.offline', archive);
+		fs.unlinkSync(program.recorded);
+		store.replace('recording', [other]);
+		await assert.rejects(deleteManual(deletions), { status: 409 });
+		assert.deepEqual(store.read('recorded'), [program, other]);
+		store.replace('recording', []);
+		await deleteManual(deletions);
+		assert.deepEqual(store.read('recorded'), [other]);
+		assert.deepEqual(deletions.pending(), []);
 	});
 
 	it('removes only the missing history entry on a read-only NFS recording directory', function () {

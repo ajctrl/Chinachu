@@ -245,6 +245,30 @@ describe('WUI database contention over HTTP', function () {
 		}
 	});
 
+	for (const retry of [false, true]) {
+		it('deletes only the requested history for a missing shared file on ' + (retry ? 'retry' : 'first request'), async function () {
+			const file = path.join(fixture.root, 'shared.ts');
+			const one = { id: 'one', start: 1, recorded: file };
+			const two = { id: 'two', start: 2, recorded: file };
+			fs.writeFileSync(file, 'shared');
+			db.replace('recorded', [one, two]);
+			const remove = id => request('recorded/' + id + '.json', {
+				method: 'DELETE', headers: { 'x-requested-with': 'XMLHttpRequest' }
+			});
+			const deletions = new RecordingDeletions(db, fixture.root);
+			assert.equal((await remove(two.id)).status, 409);
+			const otherRequest = deletions.pending();
+			assert.equal(otherRequest.length, 1);
+			if (retry) assert.equal((await remove(one.id)).status, 409);
+			assert.equal(fs.readFileSync(file, 'utf8'), 'shared');
+			fs.unlinkSync(file);
+
+			assert.equal((await remove(one.id)).status, 200);
+			assert.deepEqual(db.read('recorded'), [two]);
+			assert.deepEqual(deletions.pending(), otherRequest);
+		});
+	}
+
 	it('deletes only the requested history entry when its subdirectory has moved', async function () {
 		const series = path.join(fixture.root, 'series');
 		const archive = path.join(fixture.root, 'archive');
