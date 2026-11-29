@@ -46,6 +46,9 @@ const pkg = require("./package.json");
 const config = require(CONFIG_FILE);
 const simulation = !!opts.get('s');
 const store = new StateStore(__dirname, { simulation });
+// Keep the snapshot readable during a full EPG rewrite. The rollback journal
+// can take an exclusive lock before commit if dirty pages spill to disk.
+if (!simulation) store.db.exec('PRAGMA cache_spill = OFF');
 let tuners = null;
 
 // Mirakurun Client

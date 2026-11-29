@@ -296,6 +296,43 @@ describe('scheduler and CLI persistence', function () {
 	});
 	afterEach(function () { fixture.close(); });
 
+	it('keeps the committed state readable while publishing a large schedule', function () {
+		const reader = fixture.open();
+		reader.db.exec('PRAGMA busy_timeout = 0');
+		const first = program({ title: 'Keep', fullTitle: 'Keep' });
+		const filler = { ...first, title: 'Extra', fullTitle: 'Extra', detail: '説明'.repeat(250) };
+		const programs = [first, ...Array.from({ length: 6000 }, (_, index) => ({ ...filler, id: 'extra-' + index }))];
+		const rules = [{ reserve_titles: ['Keep'] }];
+		const history = [{ id: 'old', recorded: '/録画/番組.ts' }];
+		store.replace('schedule', [{ programs }]);
+		store.replace('rules', rules);
+		store.replace('recorded', history);
+		const revision = reader.revision('schedule').revision;
+		let duringWrite, readError;
+		store.db.function('probe_reader', () => {
+			try {
+				duringWrite = reader.transaction(() => ({
+					revision: reader.revision('schedule').revision,
+					rules: reader.read('rules'),
+					recorded: reader.read('recorded'),
+					reserves: reader.read('reserves')
+				}), false);
+			} catch (error) { readError = error; }
+			return null;
+		});
+		store.db.exec(`
+			CREATE TEMP TRIGGER probe_schedule_reader AFTER INSERT ON programs
+			WHEN NEW.position = 6000 BEGIN SELECT probe_reader(); END
+		`);
+
+		run('app-scheduler.js');
+
+		assert.ifError(readError);
+		assert.deepEqual(duringWrite, { revision, rules, recorded: history, reserves: [] });
+		assert.equal(reader.revision('schedule').revision, revision + 1);
+		assert.deepEqual(reader.read('reserves').map(item => item.id), [first.id]);
+	});
+
 	for (const collection of ['rules', 'excludes', 'reserves']) {
 		it('keeps planning outside SQLite and retries a concurrent edit to ' + collection, function () {
 			const other = fixture.open();
