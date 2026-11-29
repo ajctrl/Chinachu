@@ -17,6 +17,15 @@ describe('SQLite state and migration', function () {
 	const manual = { ...first, isManualReserved: true, '1seg': true };
 	const finished = { ...manual, recorded: '/録画/番組.ts' };
 
+	it('omits the old partial flag from imported and existing recording history', function () {
+		const legacy = { ...finished, isPartial: true };
+		fixture = stateFixture({ 'data/recorded.json': [legacy] });
+		const store = fixture.open();
+		assert.deepEqual(store.read('recorded'), [finished]);
+		store.db.prepare("UPDATE items SET value = ? WHERE name = 'recorded'").run(JSON.stringify(legacy));
+		assert.deepEqual(store.read('recorded'), [finished]);
+	});
+
 	it('round-trips ordered channels, duplicate program IDs, rule order and recording paths exactly once', function () {
 		const duplicate = { ...first, start: 80, end: 99, channel: { id: 'last' } };
 		const schedule = [{ id: 'ch', programs: [first] }, { id: 'empty', programs: [] }, { id: 'last', programs: [duplicate] }];
@@ -184,11 +193,48 @@ describe('SQLite state and migration', function () {
 		assert.deepEqual(cli.read('reserves'), [other]);
 	});
 
+	it('acknowledges a stop from an older database atomically with the released preparation', function () {
+		fixture = stateFixture({ 'data/recording.json': [manual], 'data/reserves.json': [manual] });
+		const store = fixture.open();
+		store.db.exec('CREATE TABLE recording_stops (id TEXT PRIMARY KEY, start INTEGER, end INTEGER, revision INTEGER NOT NULL)');
+		store.db.prepare('INSERT INTO recording_stops VALUES (?, ?, ?, 1)').run(manual.id, manual.start, manual.end);
+		store.db.exec("CREATE TRIGGER full BEFORE DELETE ON items WHEN old.name = 'recording' BEGIN SELECT RAISE(ABORT, 'full'); END");
+		assert.throws(() => saveRecording(store, [], 0, [manual]), /full/);
+		assert.equal(store.db.prepare('SELECT count(*) AS n FROM recording_stops').get().n, 1);
+		assert.deepEqual(store.read('reserves'), [manual]);
+		assert.deepEqual(store.read('recording'), [manual]);
+		store.db.exec('DROP TRIGGER full');
+		saveRecording(store, [], 0, [manual]);
+		assert.deepEqual(store.db.prepare('SELECT * FROM recording_stops').all(), []);
+		assert.deepEqual(store.read('reserves'), []);
+		assert.deepEqual(store.read('recording'), []);
+	});
+
 	it('retains a later manual reservation when an event ID is reused', function () {
 		const later = { ...manual, start: finished.end + 1, end: finished.end + 200 };
 		fixture = stateFixture({ 'data/recording.json': [finished], 'data/reserves.json': [later] });
 		const store = fixture.open();
 		finishRecording(store, finished);
 		assert.deepEqual(store.read('reserves'), [later]);
+	});
+
+	it('preserves a pending time change on the first v1 write and forgets it after the reservation is removed', function () {
+		const now = Date.now();
+		const live = { id: 'abc', start: now, end: now + 60000 };
+		const later = { ...live, start: live.end, end: live.end + 60000 };
+		const other = { ...later, id: 'other' };
+		fixture = stateFixture({ 'data/recording.json': [live], 'data/reserves.json': [later] });
+		const store = fixture.open();
+		assert.equal(store.hasReservationMoves(), false);
+		store.replace('reserves', [later, other]);
+		const latest = { ...later, start: later.end, end: later.end + 60000 };
+		store.replace('reserves', [latest, other]);
+		const cli = fixture.open();
+		requestStop(cli, live.id);
+		assert.equal(cli.read('reserves')[0].isSkip, true);
+		store.replace('reserves', [other]);
+		store.replace('reserves', [latest, other]);
+		requestStop(cli, live.id);
+		assert.equal(cli.read('reserves')[0].isSkip, undefined);
 	});
 });

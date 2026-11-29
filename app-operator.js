@@ -9,11 +9,12 @@
 const CONFIG_FILE = __dirname + '/config.json';
 // 標準モジュールのロード
 const fs = require('fs');
+const path = require('node:path');
 const child_process = require('child_process');
 const { log } = require('./lib/logger');
 const { StateStore } = require('./lib/state-store');
 const { RecordingJournal } = require('./lib/recording-journal');
-const { saveRecording, finishRecording, sameAiring } = require('./lib/program-state');
+const { saveRecording, finishRecording, sameAiring, publishedAiringOf, currentReservation, reservationForRetry } = require('./lib/program-state');
 const { createGotifyNotifier } = require('./lib/gotify-notifier');
 const { configureMirakurunClient } = require('./lib/mirakurun-client');
 
@@ -32,11 +33,14 @@ const mirakurun = new (require("mirakurun").default)();
 //
 let reserves = [];
 let recording = [];
+const releasedAttempts = [];
 let recordingSaveRetry = null;
+const receivedUpdates = new WeakMap();
 let recordingPublished = false;
 let startupRecordingRevision;
 let journal;
-let recovering = [];
+let pendingCompletions = [];
+let pendingHooks = [];
 let shuttingDown = false;
 
 // 設定の読み込み
@@ -129,6 +133,7 @@ function checkReserves() {
 	for (let i = 0, l = reserves.length; i < l; i++) {
 		reservesChecker(reserves[i]);
 	}
+	settlePendingHooks();
 }
 
 // 裏ループ
@@ -155,47 +160,41 @@ function reservesChecker(program) {
 	}
 
 	// 予約時間超過
-	if (clock > program.end) {
+	if (clock >= program.end) {
 		return;
 	}
 
 	// 予約準備時間内
 	if (program.start - clock < prepTime) {
-		if (!isRecording(program) && !recovering.some(entry => sameAiring(entry.program, program))) {
-			prepRecord(program);
-		}
-	}
-}
-
-// 録画中か
-function isRecording(program) {
-
-	for (let i = 0, l = recording.length; i < l; i++) {
-		if (recording[i].id === program.id) {
-			return true;
-		}
-	}
-
-	return false;
-}
-
-// 録画中の番組を更新
-function recordingUpdater(program) {
-
-	for (let i = 0, l = recording.length; i < l; i++) {
-		if (recording[i]._abortController && recording[i].id === program.id) {
-			for (let k in program) {
-				if (program.hasOwnProperty(k)) {
-					recording[i][k] = program[k];
-				}
+		if (recording.some(item => item.id === program.id && (item._abortController || item._stream))) return;
+		const completions = pendingCompletions.filter(entry => entry.program.id === program.id);
+		const index = releasedAttempts.findIndex(entry => sameAiring(receivedUpdates.get(entry.program) ?? entry.program, program));
+		if (completions.length || index >= 0) {
+			if (index >= 0 && !releasedAttempts[index].retryable) return;
+			let retry;
+			try {
+				const stopRevision = completions.some(entry => !entry.liveProgram) ? 0 : startupRecordingRevision;
+				retry = reservationForRetry(store, program, stopRevision, releasedAttempts[index]?.program, completions);
+			} catch (error) {
+				if ((error.errcode & 255) === 5) return; // Recheck on the next tick when SQLite allows reads.
+				throw error;
 			}
-			return;
+			if (!retry || retry.program.end <= clock || retry.program.start - clock >= prepTime) return;
+			program = retry.program;
+			const pending = retry.pending;
+			// The retry now owns any stop arriving before we publish its live state.
+			if (index >= 0) releasedAttempts.splice(index, 1);
+			if (pending) {
+				pending.successor = program;
+				recording = recording.filter(item => item !== pending.liveProgram);
+			}
 		}
+		prepRecord(program);
 	}
 }
 
 function exitWhenDrained() {
-	if (shuttingDown && recording.length === 0 && recovering.length === 0 && recordingSaveRetry === null) process.exit(0);
+	if (shuttingDown && recording.length === 0 && pendingCompletions.length === 0 && recordingSaveRetry === null) process.exit(0);
 }
 
 function shutdown() {
@@ -214,7 +213,7 @@ function shutdown() {
 		if (_stream) {
 			_stream.destroy();
 		} else {
-			recording.splice(i, 1);
+			releaseUnrecorded(recording[i]);
 			cancelledPreparation = true;
 		}
 	}
@@ -267,7 +266,10 @@ function printProgram(program) {
 function persistRecording() {
 	if (recordingSaveRetry !== null) return;
 	try {
-		saveRecording(store, recording, startupRecordingRevision);
+		const recovering = pendingCompletions.filter(entry => !entry.liveProgram).map(entry => entry.publishedAiring ?? entry.program);
+		const updatedReserves = saveRecording(store, recording, startupRecordingRevision, releasedAttempts.map(entry => entry.program), recovering, receivedUpdates);
+		if (updatedReserves) reserves = updatedReserves;
+		releasedAttempts.length = 0;
 		recordingPublished = true;
 		log('WRITE: recording');
 	} catch (error) {
@@ -279,6 +281,12 @@ function persistRecording() {
 		return;
 	}
 	exitWhenDrained();
+}
+
+function releaseUnrecorded(program, retryable = false) {
+	delete program._abortController;
+	recording = recording.filter(item => item !== program);
+	releasedAttempts.push({ program, retryable });
 }
 
 // 録画準備
@@ -308,13 +316,13 @@ function prepRecord(program) {
 		signal: abortController.signal
 	})
 		.then(stream => {
-			if (shuttingDown) { stream.destroy(); return; }
+			if (abortController.signal.aborted) { stream.destroy(); return; }
 			try { doRecord(program, stream); }
 			catch (error) { stream.destroy(); throw error; }
 		})
 		.catch(err => {
 
-			if (shuttingDown || program._stream) {
+			if (shuttingDown || program._abortController !== abortController || program._stream) {
 				return;
 			}
 
@@ -328,12 +336,8 @@ function prepRecord(program) {
 
 			// リトライ
 			setTimeout(() => {
-				if (shuttingDown) return;
-				const index = recording.indexOf(program);
-				if (index !== -1) {
-					recording.splice(index, 1);
-				}
-				delete program._abortController;
+				if (shuttingDown || program._abortController !== abortController) return;
+				releaseUnrecorded(program, !abortController.signal.aborted);
 				persistRecording();
 			}, 5000);
 		});
@@ -342,31 +346,39 @@ function prepRecord(program) {
 	persistRecording();
 }
 
+const mirakurunTuner = {
+	name: `Mirakurun (${mirakurun.host ? mirakurun.host : "UnixSocket"})`,
+	command: "*",
+	isScrambling: false
+};
+
+function recordedName(program) {
+	return chinachu.formatRecordedName({ ...program, tuner: mirakurunTuner }, program.recordedFormat || config.recordedFormat);
+}
+
 // 録画実行
 function doRecord(program, stream) {
 	const abortController = program._abortController;
-	let completedProgram;
+	let completedProgram, stopRequested;
 
 	log('RECORD: ' + printProgram(program));
 
 	// dummy
-	program.tuner = {
-		name: `Mirakurun (${mirakurun.host ? mirakurun.host : "UnixSocket"})`,
-		command: "*",
-		isScrambling: false
-	};
+	program.tuner = mirakurunTuner;
 	program.command = `mirakurun type=${program.channel.type} url=${stream.req.path} priority=${program.priority}`;// dummy
 	program.pid = -1;// dummy
 
 	// 保存先パス
-	const recPath = chinachu.resolveRecordingPath(config.recordedDir, chinachu.formatRecordedName(program, program.recordedFormat || config.recordedFormat));
+	const recPath = chinachu.resolveRecordingPath(config.recordedDir, recordedName(program));
 	program.recorded = recPath;
 
 	// 保存先を安全に開き、以降はパスを再解決しない。
 	const recFd = chinachu.openRecordingFile(config.recordedDir, recPath, true);
-	let recFile;
-	try { recFile = fs.createWriteStream(null, { fd: recFd, autoClose: true }); }
-	catch (error) { fs.closeSync(recFd); throw error; }
+	let recFile, closing;
+	try {
+		recFile = fs.createWriteStream(null, { fd: recFd, autoClose: true,
+			fs: { write: fs.write, writev: fs.writev, close: closeRecordingFile } });
+	} catch (error) { fs.closeSync(recFd); throw error; }
 	log('STREAM: ' + recPath);
 	Object.defineProperty(program, "_stream", {
 		configurable: true,
@@ -389,13 +401,21 @@ function doRecord(program, stream) {
 	recFile.once('error', err => log('ERROR: ' + recPath, err));
 	recFile.once('close', () => {
 		finalize();
-		if (recFile.errored || !recFile.writableFinished) {
-			// Keep the reservation so an ongoing broadcast can resume on the next tick.
-			recording = recording.filter(item => item !== program);
+		delete program._stream;
+		const outcome = completionOutcome();
+		if (!outcome) {
+			if (closing) discardCompletion(closing.sequence);
+			releaseUnrecorded(program, !stopRequested);
 			persistRecording();
 			return;
 		}
-		persistCompletion(completedProgram, program);
+		// A close error can change the result after the writes have drained.
+		if (closing.outcome !== outcome) {
+			closing.outcome = outcome;
+			closing.revise = true;
+		}
+		pendingCompletions.push(closing);
+		persistCompletion(closing);
 	});
 
 	// 状態更新
@@ -417,13 +437,46 @@ function doRecord(program, stream) {
 		);
 	}
 
+	function completionOutcome() {
+		// An empty tuner stream can end cleanly before delivering any recording.
+		if (!recFile.bytesWritten && !stopRequested) return null;
+		if (recFile.writableFinished && !recFile.errored) return 'finished';
+		if (!recFile.bytesWritten) return null;
+		return stopRequested ? 'stopped-after-write-failure' : 'write-failed';
+	}
+
+	// All writes have drained, but the fd still owns the writer lock. A deleter
+	// taking that lock after close must already be able to see our durable claim.
+	function closeRecordingFile(fd, callback) {
+		finalize();
+		const outcome = completionOutcome();
+		if (outcome) {
+			closing ??= { program: completedProgram, liveProgram: program, outcome };
+			const published = publishedAiringOf(program);
+			if (published.start !== completedProgram.start || published.end !== completedProgram.end) {
+				closing.publishedAiring = { id: published.id, start: published.start, end: published.end };
+			}
+			const ownedHooks = pendingHooks.filter(hook => hook.writer === program && hook.program.recorded === recPath);
+			if (ownedHooks.length) closing.hookSequences = ownedHooks.map(hook => hook.sequence);
+			try { closing.sequence = journal.append(completedProgram, outcome, closing.publishedAiring, closing.hookSequences); }
+			catch (error) {
+				log('ERROR: recording journal save failed: ' + error.message);
+				setTimeout(() => closeRecordingFile(fd, callback), 1000);
+				return;
+			}
+		}
+		fs.close(fd, callback);
+	}
+
 	// お片付け
 	function finalize() {
 		if (completedProgram) return;
+		// Closing the input below also aborts it. Remember whether a stop came first.
+		stopRequested = abortController.signal.aborted;
 		delete program.pid;
-		delete program._stream;
 		delete program._abortController;
-		completedProgram = { ...program };
+		// A blocked live-state commit must not discard a schedule update at close.
+		completedProgram = { ...program, ...receivedUpdates.get(program), recorded: recPath };
 
 		stream.unpipe();
 		if (!abortController.signal.aborted) {
@@ -434,25 +487,140 @@ function doRecord(program, stream) {
 	}
 }
 
-function persistCompletion(completedProgram, liveProgram, sequence) {
+function discardCompletion(sequence) {
+	try { journal.discard(sequence); }
+	catch (error) {
+		log('ERROR: recording journal cleanup failed: ' + error.message);
+		setTimeout(() => discardCompletion(sequence), 1000);
+	}
+}
+
+function retryCompletion(entry) {
+	entry.retryTimer ??= setTimeout(() => {
+		entry.retryTimer = null;
+		persistCompletion(entry);
+	}, 1000);
+}
+
+function runRecordedCommand(program) {
+	if (!config.recordedCommand) return;
+	const child = child_process.spawn(config.recordedCommand, [program.recorded, JSON.stringify(program)]);
+	log('SPAWN: ' + config.recordedCommand + ' (pid=' + child.pid + ')');
+}
+
+function matchesRecordingPath(reserve, filename) {
+	try { return path.resolve(config.recordedDir, recordedName(reserve)) === filename; }
+	catch { return false; } // An invalid recording path cannot append to this file.
+}
+
+function willAppend(reserve, filename) {
+	if (!reserve || reserve.isSkip || reserve.end <= Date.now()) return false;
+	return matchesRecordingPath(reserve, filename);
+}
+
+function isHookSuccessor(hook, program, reserve) {
+	return sameAiring(program, hook.successor) || (reserve && sameAiring(program, reserve));
+}
+
+function ownsHookCompletion(hook, entry, reserve) {
+	return entry.program.recorded === hook.program.recorded &&
+		(entry.hookSequences?.includes(hook.sequence) || isHookSuccessor(hook, entry.program, reserve));
+}
+
+function nextHookOwner(entry, later, reservations) {
+	const { program, successor } = entry;
+	const reserve = currentReservation(store, program, reservations);
+	const closed = later.find(next => next.program.recorded === program.recorded && next.outcome === 'finished' && (
+		(successor && next.liveProgram === successor) ||
+		sameAiring(next.publishedAiring ?? next.program, entry.publishedAiring ?? program) ||
+		(reserve && sameAiring(next.program, reserve))
+	));
+	if (closed) return closed.program;
+	if (successor?._stream) return successor.recorded === program.recorded ? successor : null;
+	if (successor?._abortController && matchesRecordingPath(successor, program.recorded)) return successor;
+	if (reserve && !sameAiring(program, reserve) && willAppend(reserve, program.recorded)) return reserve;
+}
+
+// A postponed reservation can still be waiting for its first tuner request.
+// Its hook stays in the journal across shutdown, independently of the saved history.
+function settlePendingHooks() {
+	for (const hook of pendingHooks) {
+		try {
+			const ready = store.transaction(() => {
+				const reserve = currentReservation(store, hook.program, store.read('reserves'));
+				const writer = recording.find(item => (item === hook.writer || isHookSuccessor(hook, item, reserve)) &&
+					(item._stream ? item.recorded === hook.program.recorded :
+						item._abortController && matchesRecordingPath(item, hook.program.recorded)));
+				if (writer) {
+					// Cancellation can erase the schedule move while this attempt is still writing.
+					hook.writer = writer;
+					return false;
+				}
+				if (pendingCompletions.some(entry => ownsHookCompletion(hook, entry, reserve))) return false;
+				if (willAppend(reserve, hook.program.recorded)) return false;
+				journal.discard(hook.sequence);
+				return true;
+			}, false);
+			if (!ready) continue;
+			pendingHooks = pendingHooks.filter(item => item !== hook);
+			runRecordedCommand(hook.program);
+		} catch (error) { log('ERROR: recording hook recovery failed: ' + error.message); }
+	}
+}
+
+function persistCompletion(entry) {
+	if (!pendingCompletions.includes(entry)) return;
+	const { program, liveProgram, outcome } = entry;
+	let result, supersededHooks = [];
 	try {
-		sequence ??= journal.append(completedProgram);
-		const remainingReserves = journal.finish(sequence, () => finishRecording(store, completedProgram));
-		if (completedProgram.isManualReserved) reserves = remainingReserves;
+		// Keep history in journal order so the latest airing retains the unsuffixed ID.
+		const airings = pendingCompletions.filter(pending => pending.program.id === program.id);
+		for (const pending of airings) {
+			if (pending.revise) {
+				journal.revise(pending.sequence, pending.program, pending.outcome, pending.publishedAiring, pending.hookSequences);
+				delete pending.revise;
+			}
+		}
+		if (airings[0] !== entry) return retryCompletion(entry);
+		const later = airings.slice(1);
+		result = journal.finish(entry.sequence, () => {
+			if (outcome === 'finished' && pendingHooks.length) {
+				const reservations = store.read('reserves');
+				supersededHooks = pendingHooks.filter(hook =>
+					ownsHookCompletion(hook, entry, currentReservation(store, hook.program, reservations)));
+				for (const hook of supersededHooks) journal.discard(hook.sequence);
+			}
+			// A resumed attempt owns the live row, stop request and reservation.
+			const resumed = entry.successor || later.some(next =>
+				(next.publishedAiring && sameAiring(next.publishedAiring, entry.publishedAiring ?? program)) ||
+				(outcome !== 'finished' && sameAiring(next.program, program)));
+			const saved = resumed ? { historyEntry: store.addToHistory(program) } :
+				finishRecording(store, program, { retryWrite: outcome === 'write-failed', now: Date.now(), publishedAiring: entry.publishedAiring });
+			if (config.recordedCommand && outcome === 'finished') {
+				const owner = nextHookOwner(entry, later, saved.reserves ?? store.read('reserves'));
+				if (owner) saved.hookSuccessor = { id: owner.id, start: owner.start, end: owner.end };
+			}
+			return saved;
+		});
 	} catch (error) {
 		log('ERROR: recording metadata save failed: ' + error.message);
-		setTimeout(() => persistCompletion(completedProgram, liveProgram, sequence), 1000);
+	}
+	if (!result) return retryCompletion(entry);
+	pendingHooks = pendingHooks.filter(hook => !supersededHooks.includes(hook));
+	if (result.hookSuccessor) pendingHooks.push({ sequence: entry.sequence, program, successor: result.hookSuccessor });
+	if (result.reserves) reserves = result.reserves;
+	const completedProgram = result.historyEntry;
+	if (liveProgram) recording = recording.filter(item => item !== liveProgram);
+	pendingCompletions = pendingCompletions.filter(pending => pending !== entry);
+	log('WRITE: recorded, recording');
+	if (outcome !== 'finished') {
+		log('WRITE FAILED: ' + printProgram(completedProgram));
+		exitWhenDrained();
 		return;
 	}
-	if (liveProgram) recording = recording.filter(item => item !== liveProgram);
-	else recovering = recovering.filter(entry => entry.sequence !== sequence);
-	log('WRITE: recorded, recording');
 
 	// ポストプロセス
-	if (config.recordedCommand) {
-		const postProcess = child_process.spawn(config.recordedCommand, [completedProgram.recorded, JSON.stringify(completedProgram)]);
-		log('SPAWN: ' + config.recordedCommand + ' (pid=' + postProcess.pid + ')');
-	}
+	if (!result.hookSuccessor) runRecordedCommand(completedProgram);
 
 	// Gotify
 	if (gotifyNotifier && config.operGotifyFormat.end) {
@@ -477,10 +645,15 @@ function persistCompletion(completedProgram, liveProgram, sequence) {
 // 録画中止
 function stopRecording(request) {
 
-	const program = recording.find(item => sameAiring(item, request));
+	const program = recording.find(item => item === request || sameAiring(publishedAiringOf(item), request));
 
 	if (program && program._abortController) {
+		const preparing = !program._stream;
 		program._abortController.abort();
+		if (preparing) {
+			releaseUnrecorded(program);
+			persistRecording();
+		}
 	}
 }
 
@@ -546,15 +719,28 @@ function storageChecker() {
 	});
 }
 
+// Keep the verified reservation object that preparation will use, even if SQLite
+// becomes unreadable before the tuner opens or a cancellation removes the move.
+function readReservations() {
+	reserves = store.read('reserves');
+	for (const hook of pendingHooks) {
+		if (!recording.includes(hook.writer)) hook.writer = currentReservation(store, hook.program, reserves);
+	}
+}
+
 // データ更新監視
 function onStateChange(name) {
 	if (shuttingDown) return;
 	if (name === 'reserves') {
-		reserves = store.read('reserves');
-		if (recording.length > 0) {
-			reserves.forEach(recordingUpdater);
-			persistRecording();
-		}
+		store.transaction(() => {
+			readReservations();
+			const attempts = recording.filter(program => program._abortController).concat(releasedAttempts.map(entry => entry.program));
+			for (const program of attempts) {
+				const reserve = currentReservation(store, receivedUpdates.get(program) ?? program, reserves);
+				if (reserve) receivedUpdates.set(program, reserve);
+			}
+		}, false);
+		if (recording.length > 0) persistRecording();
 	} else if (name === 'recording' && recordingPublished) {
 		store.read('recording').filter(program => program.abort).forEach(stopRecording);
 	}
@@ -566,9 +752,11 @@ function startOperator() {
 		store.db.exec('PRAGMA busy_timeout = 0');
 		journal ??= new RecordingJournal(store, __dirname);
 		store.transaction(() => {
-			reserves = store.read('reserves');
 			startupRecordingRevision = store.revision('recording').revision;
-			recovering = journal.pending();
+			const queued = journal.pending();
+			pendingCompletions = queued.filter(entry => entry.outcome !== 'pending-hook');
+			pendingHooks = queued.filter(entry => entry.outcome === 'pending-hook');
+			readReservations();
 			store.watch(onStateChange);
 		}, false);
 	} catch (error) {
@@ -581,7 +769,8 @@ function startOperator() {
 		setTimeout(startOperator, 1000);
 		return;
 	}
-	for (const { program, sequence } of recovering) persistCompletion(program, null, sequence);
+	for (const entry of pendingCompletions) persistCompletion(entry);
+	settlePendingHooks();
 	persistRecording();
 	setInterval(checkReserves, 3000);
 	setInterval(checkServices, 6000);
