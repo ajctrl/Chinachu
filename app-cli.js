@@ -351,7 +351,10 @@ switch (opts.get('mode')) {
 		break;
 	// Clean-up
 	case 'cleanup':
-		store.transaction(chinachuCleanup, !simulation);
+		chinachuCleanup().catch(error => {
+			console.error(error);
+			process.exitCode = 1;
+		});
 		break;
 	// IRC bot
 	case 'ircbot':
@@ -668,39 +671,19 @@ function chinachuProgramList(target) {
 }
 
 // Clean-up
-function chinachuCleanup() {
-	var t = new Table;
-
-	var recorded = store.read('recorded');
-	recorded = (function() {
-		var array = [];
-
-		recorded.forEach(function(a) {
-			if (fs.existsSync(a.recorded)) {
-				array.push(a);
-
-				t.cell('action', 'exist');
-			} else {
-				if (opts.get('simulation')) {
-					t.cell('action', '[simulation] removed');
-				} else {
-					t.cell('action', 'removed');
-				}
-			}
-
-			t.cell('Program ID', a.id);
-			t.cell('Recorded', a.recorded);
-
-			t.newRow();
-		});
-
-		return array;
-	})();
-
-	if (!opts.get('simulation')) {
-		store.replace('recorded', recorded);
+async function chinachuCleanup() {
+	const { cleanupRecorded } = require('./lib/recorded-cleanup');
+	const { RecordingDeletions } = require('./lib/recording-deletions');
+	const deletions = new RecordingDeletions(store, config.recordedDir);
+	const { history, actions } = await cleanupRecorded(deletions, { simulation });
+	const t = new Table;
+	for (const [index, program] of history.entries()) {
+		const action = actions[index];
+		t.cell('action', simulation && action === 'removed' ? '[simulation] removed' : action);
+		t.cell('Program ID', program.id);
+		t.cell('Recorded', program.recorded);
+		t.newRow();
 	}
-
 	console.log(t.print().trim());
 }
 

@@ -30,6 +30,7 @@ const { Server } = require('socket.io');
 const chinachu = require('chinachu-common');
 const mirakurun = new (require("mirakurun").default)();
 const configStore = require('./lib/config-store');
+const { removeIdleFile } = require('./lib/recording-deletions');
 const { openWuiState, stateScripts, mediaCollections } = require('./lib/wui-state');
 const { log } = require('./lib/logger');
 const { configureMirakurunClient } = require('./lib/mirakurun-client');
@@ -583,6 +584,7 @@ function httpServerMain(req, res, query) {
 				Buffer       : Buffer,
 				zlib         : zlib,
 				chinachu     : chinachu,
+				removeRecordedFile: filename => removeIdleFile(__dirname, config.recordedDir, filename),
 				mirakurun    : mirakurun,
 				config       : config,
 				configStore  : configStore,

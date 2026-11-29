@@ -11,6 +11,7 @@ const { stateFixture } = require('./helpers/state');
 
 const { changeReservation, requestStop } = require('../lib/program-state');
 const { RecordingJournal } = require('../lib/recording-journal');
+const { RecordingDeletions, removeIdleFile } = require('../lib/recording-deletions');
 
 const operator = require.resolve('../app-operator');
 const requireOperator = createRequire(operator);
@@ -354,6 +355,87 @@ describe('operator recording and SQLite write contention', function() {
 			}
 		});
 	}
+
+	for (const mode of ['manual', 'automatic']) {
+		it('protects a closed, unpublished file from ' + mode + ' deletion until history commits', async function() {
+			setup(['one']);
+			const [program] = locker.read('reserves');
+			program.recordedFormat = 'shared.ts';
+			const file = path.join(root, 'shared.ts');
+			const old = { id: 'old', start: program.start - 86400000, recorded: file };
+			fs.writeFileSync(file, 'old');
+			locker.addToHistory(old);
+			locker.replace('reserves', [program]);
+			onStoreChange('reserves');
+			locker.db.exec('BEGIN IMMEDIATE');
+			checkReserves();
+			await new Promise(resolve => setImmediate(resolve));
+			const closed = once(outputs[0], 'close');
+			inputs.get('one').end('new');
+			await closed;
+			locker.db.exec('COMMIT');
+			assert.deepEqual(programIds('recording'), []);
+			assert.deepEqual(programIds('recorded'), ['old']);
+			const deletions = new RecordingDeletions(locker, root);
+			assert.throws(() => removeIdleFile(root, root, file), { status: 409 });
+			if (mode === 'manual') {
+				const request = locker.transaction(() => deletions.prepareManual(old));
+				new RecordingDeletions(fixture.open(), root).recover(error => assert.equal(error.status, 409));
+				assert.equal(deletions.unlinkOrDefer(request).status, 409);
+			} else {
+				const other = { id: 'other', start: old.start, recorded: path.join(root, 'other.ts') };
+				fs.writeFileSync(other.recorded, 'other');
+				locker.addToHistory(other);
+				await deletions.removeOldest(error => assert.equal(error.status, 409));
+				assert.equal(fs.existsSync(other.recorded), false);
+			}
+			for (const retry of retries.splice(0)) retry();
+			assert.deepEqual(programIds('recorded'), ['old', 'one']);
+			assert.equal(fs.readFileSync(file, 'utf8'), 'oldnew');
+		});
+	}
+
+	it('protects the journaled file when startup replays a deletion before committing history', function() {
+		setup(['one'], fs, false, ([program]) => {
+			const file = path.join(root, 'shared.ts');
+			const old = { id: 'old', start: program.start - 86400000, recorded: file };
+			locker.addToHistory(old);
+			fs.writeFileSync(file, 'oldnew');
+			const previous = fixture.open();
+			const journal = new RecordingJournal(previous, root);
+			// The original journal format stored the program directly.
+			previous.db.prepare('INSERT INTO recovery.pending(program) VALUES (?)')
+				.run(JSON.stringify({ ...program, recorded: file }));
+			const deletions = new RecordingDeletions(locker, root);
+			locker.transaction(() => deletions.prepareManual(old));
+			assert.equal(journal.pending().length, 1);
+		});
+		assert.deepEqual(programIds('recorded'), ['old', 'one']);
+		assert.equal(fs.readFileSync(postprocessed[0].recorded, 'utf8'), 'oldnew');
+	});
+
+	it('retains the writer lock until the completion journal can accept the file', async function() {
+		setup(['one']);
+		checkReserves();
+		await new Promise(resolve => setImmediate(resolve));
+		const file = locker.read('recording')[0].recorded;
+		const busy = new (require('node:sqlite').DatabaseSync)(path.join(root, 'data/recording-pending.sqlite'));
+		try {
+			busy.exec('BEGIN IMMEDIATE');
+			const finished = once(outputs[0], 'finish');
+			const closed = once(outputs[0], 'close');
+			inputs.get('one').end('saved');
+			await finished;
+			await new Promise(resolve => setImmediate(resolve));
+			assert.equal(outputs[0].closed, false);
+			assert.throws(() => removeIdleFile(root, root, file), { status: 409 });
+			busy.exec('COMMIT');
+			for (const retry of retries.splice(0)) retry();
+			await closed;
+			assert.deepEqual(programIds('recorded'), ['one']);
+			assert.equal(fs.readFileSync(file, 'utf8'), 'saved');
+		} finally { busy.close(); }
+	});
 
 	it('revises the journal when the filesystem reports a writeback error at close', async function() {
 		setup(['one'], { ...fs, close(fd, callback) {

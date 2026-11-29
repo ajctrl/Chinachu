@@ -13,6 +13,7 @@ const path = require('node:path');
 const child_process = require('child_process');
 const { log } = require('./lib/logger');
 const { StateStore } = require('./lib/state-store');
+const { RecordingDeletions } = require('./lib/recording-deletions');
 const { RecordingJournal } = require('./lib/recording-journal');
 const { saveRecording, finishRecording, sameAiring, publishedAiringOf, currentReservation, reservationForRetry } = require('./lib/program-state');
 const { createGotifyNotifier } = require('./lib/gotify-notifier');
@@ -39,6 +40,7 @@ const receivedUpdates = new WeakMap();
 let recordingPublished = false;
 let startupRecordingRevision;
 let journal;
+let deletions;
 let pendingCompletions = [];
 let pendingHooks = [];
 let shuttingDown = false;
@@ -660,12 +662,13 @@ function stopRecording(request) {
 // ストレージチェック
 function storageChecker() {
 
-	fs.statfs(config.recordedDir, (err, info) => {
+	return fs.statfs(config.recordedDir, async (err, info) => {
 		if(err) {
 			return;
 		}
 
-		const freeMB = info.bavail * info.bsize / 1024 / 1024;
+		const availableMB = stat => stat.bavail * stat.bsize / 1024 / 1024;
+		const freeMB = availableMB(info);
 		if (freeMB < storageLowSpaceThresholdMB) {
 			stChecked = 0;// すぐに再チェックするため
 			log(`ALERT: Storage Low Space! (${freeMB} MB < ${storageLowSpaceThresholdMB} MB)`);
@@ -683,21 +686,11 @@ function storageChecker() {
 			} else if (storageLowSpaceAction === "remove") {
 				// 削除
 				try {
-					store.transaction(() => {
-						const history = store.read('recorded');
-						for (const [index, program] of history.entries()) {
-							try { chinachu.removeRecordingFile(config.recordedDir, program.recorded); }
-							catch (error) {
-								log('ERROR: recording removal failed: ' + error.message);
-								continue;
-							}
-							history.splice(index, 1);
-							store.replace('recorded', history);
-							log('WRITE: recorded');
-							break; // Check free space again before deleting another file.
-						}
+					await deletions.removeOldest(log, async () => {
+						const current = await fs.promises.statfs(config.recordedDir);
+						return availableMB(current) < storageLowSpaceThresholdMB;
 					});
-				} catch (error) { log('ERROR: recording metadata save failed: ' + error.message); }
+				} catch (error) { log('ERROR: automatic recording cleanup failed: ' + error.message); }
 			}
 
 			// 3. メール通知
@@ -751,6 +744,7 @@ function startOperator() {
 		store ??= new StateStore(__dirname);
 		store.db.exec('PRAGMA busy_timeout = 0');
 		journal ??= new RecordingJournal(store, __dirname);
+		deletions ??= new RecordingDeletions(store, config.recordedDir);
 		store.transaction(() => {
 			startupRecordingRevision = store.revision('recording').revision;
 			const queued = journal.pending();
@@ -769,6 +763,8 @@ function startOperator() {
 		setTimeout(startOperator, 1000);
 		return;
 	}
+	deletions.recover(log);
+	setInterval(() => deletions.recover(log), 60000);
 	for (const entry of pendingCompletions) persistCompletion(entry);
 	settlePendingHooks();
 	persistRecording();

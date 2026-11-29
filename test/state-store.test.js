@@ -170,6 +170,44 @@ describe('SQLite state and migration', function () {
 		assert.deepEqual(added.map(rule => rule.writer).sort(), writers);
 	});
 
+	it('reports CLI cleanup results and preserves history in simulation', async function () {
+		fixture = stateFixture();
+		const store = fixture.open();
+		const root = fixture.root;
+		const repo = path.join(__dirname, '..');
+		for (const dir of ['web', 'log']) fs.mkdirSync(path.join(root, dir));
+		for (const name of ['lib', 'node_modules']) fs.symlinkSync(path.join(repo, name), path.join(root, name));
+		fs.copyFileSync(path.join(repo, 'app-cli.js'), path.join(root, 'app-cli.js'));
+		const present = { id: 'present', recorded: path.join(root, 'empty.ts') };
+		const missing = { id: 'missing', recorded: path.join(root, 'gone.ts') };
+		const archive = path.join(root, 'archive');
+		const offline = { id: 'offline', start: 10, recorded: path.join(archive, 'video.ts') };
+		fs.writeFileSync(path.join(root, 'config.json'), JSON.stringify({ recordedDir: root }));
+		fs.mkdirSync(archive);
+		fs.writeFileSync(offline.recorded, 'video');
+		fs.writeFileSync(present.recorded, '');
+		store.replace('recorded', [present, missing, offline]);
+		const { RecordingDeletions } = require('../lib/recording-deletions');
+		const deletions = new RecordingDeletions(store, root);
+		store.transaction(() => deletions.prepare(offline, 'automatic'));
+		fs.renameSync(archive, archive + '.offline');
+		fs.mkdirSync(archive);
+		const revision = store.revision('recorded').revision;
+		const cleanup = (...args) => run(process.execPath, ['app-cli.js', '-mode', 'cleanup', ...args], { cwd: root });
+		const simulation = await cleanup('-s');
+		assert.match(simulation.stdout, /\[simulation\] removed\s+missing/);
+		assert.match(simulation.stdout, /retained\s+offline/);
+		assert.equal(store.revision('recorded').revision, revision);
+		const { stdout } = await cleanup();
+		assert.match(stdout, /exist\s+present/);
+		assert.match(stdout, /removed\s+missing/);
+		assert.match(stdout, /retained\s+offline/);
+		assert.deepEqual(store.read('recorded'), [present, offline]);
+		assert.equal(deletions.pending().length, 1);
+		assert.equal(fs.readFileSync(path.join(archive + '.offline', 'video.ts'), 'utf8'), 'video');
+		assert.equal(fs.statSync(present.recorded).size, 0);
+	});
+
 	it('keeps stop requests through operator updates and commits completion atomically, including on retry', function () {
 		const other = { id: 'other', start: 10 };
 		const old = { ...finished, recorded: '/録画/前回.ts' };

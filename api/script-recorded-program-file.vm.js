@@ -53,8 +53,8 @@
 		
 		case 'DELETE':
 			try {
-				if (!chinachu.removeRecordingFile(config.recordedDir, program.recorded)) return response.error(410);
-			} catch (error) { log(error); return response.error(403); }
+				if (!removeRecordedFile(program.recorded)) return response.error(410);
+			} catch (error) { log(error); return response.error(error.status || 403); }
 			response.head(200);
 			
 			if (request.type === 'json') {
