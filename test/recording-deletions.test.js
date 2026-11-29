@@ -279,6 +279,18 @@ describe('durable recording deletion', function () {
 		assert.deepEqual(service.pending(), []);
 	});
 
+	it('keeps the history when a fresh manual deletion cannot open the recording root', async function () {
+		const directory = moveRecordingToArchive();
+		const offline = directory + '.offline';
+		fs.renameSync(directory, offline);
+		const service = new RecordingDeletions(store, directory);
+
+		await assert.rejects(deleteManual(service), { status: 403, code: 'ENOENT' });
+		assert.deepEqual(store.read('recorded'), [program]);
+		assert.deepEqual(service.pending(), []);
+		assert.equal(fs.readFileSync(path.join(offline, path.basename(program.recorded)), 'utf8'), 'first');
+	});
+
 	it('invalidates a request already read by another worker when manual preparation is rejected', function () {
 		const original = prepare();
 		const other = new RecordingDeletions(fixture.open(), fixture.root);

@@ -245,6 +245,29 @@ describe('WUI database contention over HTTP', function () {
 		}
 	});
 
+	it('deletes only the requested history entry when its subdirectory has moved', async function () {
+		const series = path.join(fixture.root, 'series');
+		const archive = path.join(fixture.root, 'archive');
+		const program = { id: 'one', start: 1, recorded: path.join(series, 'season', 'one.ts') };
+		const other = { id: 'two', start: 2, recorded: path.join(series, 'season', 'two.ts') };
+		fs.mkdirSync(path.dirname(program.recorded), { recursive: true });
+		fs.writeFileSync(program.recorded, 'first video');
+		fs.writeFileSync(other.recorded, 'second video');
+		db.replace('recorded', [program, other]);
+		fs.renameSync(series, archive);
+
+		const removed = await request('recorded/one.json', {
+			method: 'DELETE', headers: { 'x-requested-with': 'XMLHttpRequest' }
+		});
+		assert.equal(removed.status, 200);
+		assert.deepEqual(await removed.json(), {});
+		assert.equal((await request('recorded/one.json')).status, 404);
+		assert.deepEqual(db.read('recorded'), [other]);
+		assert.deepEqual(new RecordingDeletions(db, fixture.root).pending(), []);
+		assert.equal(fs.readFileSync(path.join(archive, 'season', 'one.ts'), 'utf8'), 'first video');
+		assert.equal(fs.readFileSync(path.join(archive, 'season', 'two.ts'), 'utf8'), 'second video');
+	});
+
 	it('keeps a deferred recording through cleanup until its original parent confirms absence', async function () {
 		const archive = path.join(fixture.root, 'archive');
 		const program = { id: 'one', start: 1, recorded: path.join(archive, 'video.ts') };

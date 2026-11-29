@@ -145,12 +145,14 @@ function matchesFingerprint(current, expected) {
 		current.startsWith(expected + ':'));
 }
 
-function recordingTarget(directory, filename, io = fs, expectedRoot, expectedParent) {
+function recordingTarget(directory, filename, io = fs, { expectedRoot, expectedParent, allowMissingParent = false } = {}) {
 	return withParent(directory, filename, false, (target, parent, location) => ({
 		...location, fingerprint: fingerprint(io.lstatSync(target, { bigint: true }))
 	}), io, (location, error) => {
-		if (!location) throw error;
-		return { ...location, fingerprint: null };
+		if (location) return { ...location, fingerprint: null };
+		// This handler only sees missing path components below an opened root.
+		if (allowMissingParent && expectedParent == null) return null;
+		throw error;
 	}, expectedRoot, expectedParent);
 }
 
